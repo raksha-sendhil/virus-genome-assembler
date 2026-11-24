@@ -9,6 +9,7 @@ reference genome at random. Because the correct genome is known in both cases,
 we can measure exactly how accurate the rebuilt genome is.
 
 A full walkthrough of the code, from zero, is in [EXPLANATION.md](EXPLANATION.md).
+For presenting: [PROJECT_GUIDE.md](PROJECT_GUIDE.md) (TL;DR, the details, the code line by line, likely questions).
 
 ## Quick start (WSL / Linux)
 
