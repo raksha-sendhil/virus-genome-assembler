@@ -16,6 +16,7 @@
     k: 31,
     offline: false,    // true when server.py is not running (static demo data)
     running: false,
+    phase: '',         // 'download' or 'run' while Run assembly is busy
     loadToken: 0
   };
 
@@ -130,6 +131,10 @@
   async function selectSample(key) {
     const s = catalog[key];
     if (!s) return;
+    if (state.running) {          // finish the current run first
+      populateSampleDropdown();
+      return;
+    }
     state.sampleKey = key;
     state.mode = s.mode;
 
@@ -206,6 +211,9 @@
   }
 
   // ---- Run assembly (real run through server.py) ----
+  // Two honest phases: (1) download the fragments if this real sample has
+  // never been used, (2) run the assembler. The stage times are only shown
+  // once the assembler has finished and reported them.
   $('run-assembly-btn').addEventListener('click', async () => {
     if (state.running || !state.sampleKey) return;
     if (state.offline) {
@@ -215,29 +223,41 @@
     const s = catalog[state.sampleKey];
     const btn = $('run-assembly-btn');
     state.running = true;
+    state.phase = 'run';
     btn.disabled = true;
-
-    const needsDownload = s.mode === 'real' && !s.fastqReady;
-    setStatus(needsDownload
-      ? `Downloading ${s.id} from ENA (first time only, 60-100 MB)…`
-      : 'Running 7-stage pipeline…', 'running');
-    if (needsDownload) {
-      showNotice(`Downloading the real fragments of ${s.id} from the European Nucleotide Archive. This happens once per sample and can take a minute or two; later runs start immediately.`, 'info');
-    }
-
-    // Light up the stages one by one while the assembler works
-    let step = 0;
-    state.activeStageIdx = 0;
-    if (getSample()) renderPipelineBar();
-    const timer = setInterval(() => {
-      if (!getSample()) return;
-      step = (step + 1) % 7;
-      state.activeStageIdx = step;
+    if (getSample()) {
       renderPipelineBar();
       updateGraphStageHeader();
-    }, 350);
+    }
 
+    let failedWhile = 'Assembly';
     try {
+      if (s.mode === 'real' && s.category !== 'upload' && !s.fastqReady) {
+        failedWhile = 'Download';
+        state.phase = 'download';
+        if (getSample()) {
+          renderPipelineBar();
+          updateGraphStageHeader();
+        }
+        setStatus(`Downloading ${s.id} from ENA (first time only)…`, 'running');
+        showNotice(`Downloading the real fragments of ${s.id} from the European Nucleotide Archive (60-100 MB). This happens once per sample; the assembly starts as soon as it is done.`, 'info');
+        await api('/api/download', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: s.key })
+        });
+        s.fastqReady = true;
+        populateSampleDropdown();
+        hideNotice();
+      }
+
+      failedWhile = 'Assembly';
+      state.phase = 'run';
+      if (getSample()) {
+        renderPipelineBar();
+        updateGraphStageHeader();
+      }
+      setStatus('Running the assembler (all 7 stages)…', 'running');
       const r = await api('/api/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -245,20 +265,21 @@
       });
       results[s.key] = r;
       catalog[s.key].fastqReady = r.fastqReady;
-      clearInterval(timer);
-      state.activeStageIdx = 4;
+      state.running = false;          // before rendering, so real times show
       hideNotice();
       if (state.sampleKey === s.key) {
         if (state.autoMin) $('param-min-val').value = r.minCount;
-        renderAll();
         populateSampleDropdown();
+        renderAll();
       }
     } catch (err) {
-      clearInterval(timer);
-      state.activeStageIdx = 4;
-      if (getSample()) renderPipelineBar();
-      setStatus('Run failed', 'error');
-      showNotice(`Assembly failed: ${err.message}`, 'error');
+      state.running = false;
+      if (getSample()) renderAll();
+      setStatus(`${failedWhile} failed`, 'error');
+      const hint = failedWhile === 'Download'
+        ? '\n\nEBI\'s file server sometimes refuses connections for a few minutes. Press Run assembly again to retry, or pick a sample that is already downloaded.'
+        : '';
+      showNotice(`${failedWhile} failed: ${err.message}${hint}`, 'error');
     } finally {
       state.running = false;
       btn.disabled = false;
@@ -305,7 +326,7 @@
       btn.innerHTML = `
         <span class="stage-pill-num">${esc(st.num)}</span>
         <span class="stage-pill-name">${esc(st.name)}</span>
-        <span class="stage-pill-time">${state.running ? '…' : esc(st.time)}</span>
+        <span class="stage-pill-time">${pendingText() || esc(st.time)}</span>
       `;
       btn.addEventListener('click', () => {
         state.activeStageIdx = idx;
@@ -316,11 +337,17 @@
     });
   }
 
+  // Stage time placeholder while busy: nothing runs during a download
+  function pendingText() {
+    if (!state.running) return '';
+    return state.phase === 'download' ? 'waiting for download' : 'running…';
+  }
+
   function updateGraphStageHeader() {
     const st = getSample().stages[state.activeStageIdx];
     $('graph-stage-num').textContent = st.num;
     $('graph-stage-title').textContent = st.name;
-    $('graph-stage-time').textContent = state.running ? 'running…' : st.time;
+    $('graph-stage-time').textContent = pendingText() || st.time;
   }
 
   // ---- Render Middle de Bruijn Graph (Toy Walk) ----
@@ -384,9 +411,9 @@
 
     nodes.forEach((label, i) => {
       const { x, y } = nodePositions[i];
-      const activeNodeIdx = step === 0 ? 0 : step - 1;
-      const isCurrent = i === activeNodeIdx;
-      const isVisited = i < activeNodeIdx || (step > 0 && i === step);
+      // after walking `step` edges the walk stands on node `step`
+      const isCurrent = i === step;
+      const isVisited = i < step;
 
       let fill = '#f8fafd';
       let stroke = '#cbd5e1';
@@ -398,7 +425,7 @@
         stroke = '#8b1d41';
         textFill = '#ffffff';
         subLabel = 'CURRENT';
-      } else if (isVisited && i < step) {
+      } else if (isVisited) {
         fill = '#fce7f0';
         stroke = '#8b1d41';
         textFill = '#1e293b';
@@ -552,34 +579,68 @@
     $('raw-fasta-preview').textContent = cur.rawFasta || '';
   }
 
-  // Upload your own fragments: they are assembled and graded against SARS-CoV-2 Wuhan-Hu-1
+  // Upload your own fragments (FASTQ/FASTA, .gz ok), optionally together with
+  // the answer genome (FASTA) so the result can be graded. Select both files
+  // at once; without an answer the result is graded against Wuhan-Hu-1.
+  async function firstChar(file) {
+    if (/\.gz$/i.test(file.name)) return /\.(fastq|fq)\.gz$/i.test(file.name) ? '@' : '?';
+    return (await file.slice(0, 1).text()) || '?';
+  }
+
+  async function sortUploads(files) {
+    if (files.length === 1) return { reads: files[0], answer: null };
+    if (files.length !== 2) throw new Error('Select one fragments file, or a fragments file and its answer genome.');
+    const looksAnswer = (f) => /answer|consensus|reference|genome/i.test(f.name);
+    const [a, b] = files;
+    const [ca, cb] = [await firstChar(a), await firstChar(b)];
+    if (ca === '@' && cb !== '@') return { reads: a, answer: b };
+    if (cb === '@' && ca !== '@') return { reads: b, answer: a };
+    if (looksAnswer(a) && !looksAnswer(b)) return { reads: b, answer: a };
+    if (looksAnswer(b) && !looksAnswer(a)) return { reads: a, answer: b };
+    throw new Error('Could not tell which file is the fragments (FASTQ) and which is the answer genome. Name the answer file *.answer.fasta.');
+  }
+
+  async function uploadFile(file, key) {
+    const q = `name=${encodeURIComponent(file.name)}${key ? `&key=${encodeURIComponent(key)}` : ''}`;
+    return api(`/api/upload?${q}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file
+    });
+  }
+
   $('custom-file-input').addEventListener('change', async (e) => {
-    const file = e.target.files[0];
+    const files = Array.from(e.target.files);
     e.target.value = '';
-    if (!file) return;
+    if (!files.length || state.running) return;
     if (state.offline) {
       showNotice('Uploading needs the backend. Start it with: python3 server.py (in WSL).', 'error');
       return;
     }
-    showNotice(`Uploading ${file.name} (${(file.size / 1e6).toFixed(1)} MB)…`, 'info');
     try {
-      const up = await api(`/api/upload?name=${encodeURIComponent(file.name)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: file
-      });
+      const { reads, answer } = await sortUploads(files);
+      showNotice(`Uploading ${reads.name} (${(reads.size / 1e6).toFixed(1)} MB)…`, 'info');
+      const up = await uploadFile(reads);
+      if (answer) {
+        showNotice(`Uploading answer genome ${answer.name}…`, 'info');
+        await uploadFile(answer, up.key);
+      }
       await loadCatalog();
-      state.sampleKey = up.key;
       const s = catalog[up.key];
+      state.sampleKey = up.key;
       state.mode = s.mode;
       populateSampleDropdown();
       showSimParams();
       applyDefaults(s);
+      document.querySelectorAll('#mode-toggle .seg-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.mode === state.mode);
+      });
       $('header-sample-pill').textContent = s.id;
+      $('sidebar-sample-meta').textContent = s.meta;
       $('raw-sample-label').textContent = up.name;
       $('raw-fastq-preview').textContent = up.preview;
       renderSamplesPage();
-      showNotice(`Uploaded ${up.name}. It is now the active sample: press Run assembly on the Dashboard to rebuild it (graded against SARS-CoV-2 Wuhan-Hu-1).`, 'info');
+      showNotice(`Uploaded ${up.name}${answer ? ` with answer ${answer.name}` : ' (no answer given: graded against SARS-CoV-2 Wuhan-Hu-1)'}. It is now the active sample: press Run assembly on the Dashboard.`, 'info');
       setStatus('Uploaded · press Run assembly');
     } catch (err) {
       showNotice(`Upload failed: ${err.message}`, 'error');

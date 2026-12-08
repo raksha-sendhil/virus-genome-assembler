@@ -28,6 +28,16 @@ case "$method" in
 esac
 echo "$method $(echo "$info" | cut -f5)" > "$run.info"
 
+# EBI's file server often refuses or drops connections for a while, so every
+# file is tried over https, http and ftp, each with several retries.
+get() {   # get HOST/PATH OUTPUT
+    for proto in https http ftp; do
+        curl -fsS --connect-timeout 20 --retry 4 --retry-all-errors --retry-connrefused --retry-delay 3 "$proto://$1" -o "$2" && return 0
+        echo "  ($proto failed, trying another way)"
+    done
+    return 1
+}
+
 # 2. Download the fragments and join both read files into one
 if [ -s "$run.fastq" ]; then
     echo "Fragments of $run already downloaded."
@@ -36,7 +46,7 @@ else
     # Download each file whole (retrying if the connection drops), check it,
     # and only then unpack it, so a broken download never looks finished.
     fetch() {   # fetch URL: append the unpacked file to $run.fastq.part
-        curl -fsS --retry 5 --retry-all-errors --retry-delay 3 "https://$1" -o "$run.gz.part" &&
+        get "$1" "$run.gz.part" &&
         gzip -t "$run.gz.part" && gzip -dc "$run.gz.part" >> "$run.fastq.part"
     }
     rm -f "$run.fastq.part" "$run.gz.part"
@@ -68,7 +78,13 @@ if [ ! -s "$run.consensus.fasta" ]; then
     if [ -z "$answer" ]; then
         echo "No official genome found for this sample; compare with data/sars_cov2.fasta instead."
     else
-        curl -sS "https://${answer//#/%23}" | gzip -dc > "$run.consensus.fasta"   # '#' must be written %23 in a URL
+        # '#' must be written %23 in a URL
+        if get "${answer//#/%23}" "$run.consensus.gz" && gzip -t "$run.consensus.gz"; then
+            gzip -dc "$run.consensus.gz" > "$run.consensus.fasta"
+        else
+            echo "Could not download the official genome of $run (network problem?)."
+        fi
+        rm -f "$run.consensus.gz"
     fi
 fi
 

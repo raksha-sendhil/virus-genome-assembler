@@ -285,12 +285,12 @@
         <div class="page-header">
           <div>
             <h1>Samples &amp; Raw Input</h1>
-            <p>Select a real patient sample from ENA (COG-UK), run a simulated virus genome, or inspect raw FASTQ reads.</p>
+            <p>Select a real patient sample from ENA (COG-UK), run a simulated virus genome, or inspect raw FASTQ reads. To assemble your own sample, upload its fragments (FASTQ, .gz ok) and, to grade it, its answer genome (FASTA) together: select both files at once.</p>
           </div>
           <div class="page-header-actions">
             <label class="btn-secondary upload-label">
-              + Upload FASTQ / FASTA
-              <input type="file" id="custom-file-input" accept=".fastq,.fq,.fasta,.fa,.txt" hidden />
+              + Upload fragments (+ answer)
+              <input type="file" id="custom-file-input" accept=".fastq,.fq,.fasta,.fa,.txt,.gz" multiple hidden />
             </label>
           </div>
         </div>

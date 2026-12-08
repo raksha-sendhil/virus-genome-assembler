@@ -18,10 +18,14 @@ API (all JSON):
                                  (real samples: the saved run in results/;
                                   simulated: a fresh run with seed 42)
   POST /api/run                  run the assembler with the given settings
-  POST /api/upload?name=<file>   upload your own FASTQ/FASTA fragments
+  POST /api/download            download a real sample's fragments from ENA
+  POST /api/upload?name=<file>   upload your own fragments (FASTQ/FASTA, .gz ok)
+  POST /api/upload?name=<file>&key=<upload key>
+                                 add the answer genome (FASTA) for an upload
   GET  /api/contigs/<run_id>     download the contigs.fasta of a run
 """
 
+import gzip
 import json
 import os
 import re
@@ -62,7 +66,7 @@ STAGE_NAMES = {
 
 download_locks = {}
 download_locks_guard = threading.Lock()
-uploads = {}  # upload id -> {"path": Path, "name": str}
+uploads = {}  # upload id -> {"reads": Path, "answer": Path or None, "name": str}
 
 
 # ===================== BUILD =====================
@@ -199,17 +203,20 @@ def catalog():
             "defaults": {"k": 3, "min": 2, "strands": 1},
         }
 
-    # Fragments uploaded through the dashboard, graded against Wuhan-Hu-1
+    # Fragments uploaded through the dashboard, graded against their own
+    # answer genome if one was uploaded, else against Wuhan-Hu-1
     for up_id, up in uploads.items():
+        answer = up.get("answer")
         samples[f"upload_{up_id}"] = {
             "key": f"upload_{up_id}",
             "id": up["name"],
             "mode": "real",
             "category": "upload",
             "warning": "Uploaded",
-            "meta": "Your file · compared with SARS-CoV-2 Wuhan-Hu-1",
-            "genome": "data/sars_cov2.fasta",
-            "reads": str(up["path"]),
+            "meta": (f"Your file · answer: {answer.name.split('_', 1)[-1]}" if answer
+                     else "Your file · compared with SARS-CoV-2 Wuhan-Hu-1"),
+            "genome": str(answer) if answer else "data/sars_cov2.fasta",
+            "reads": str(up["reads"]),
             "fastqReady": True,
             "saved": None,
             "defaults": {"k": 31, "min": 0, "strands": 2},
@@ -573,6 +580,14 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.send_json({"error": "Unknown sample"}, 404)
                 result = run_assembler(sample, params)
                 return self.send_json(attach_sample_info(sample, result))
+            if url.path == "/api/download":
+                length = int(self.headers.get("Content-Length", 0))
+                params = json.loads(self.rfile.read(length) or b"{}")
+                sample = catalog().get(params.get("key", ""))
+                if not sample or sample["mode"] != "real" or sample["category"] == "upload":
+                    return self.send_json({"error": "Not a downloadable sample"}, 400)
+                ensure_fastq(sample["key"])
+                return self.send_json({"key": sample["key"], "fastqReady": True})
             if url.path == "/api/upload":
                 return self.handle_upload(url)
         except Exception as e:
@@ -580,24 +595,57 @@ class Handler(SimpleHTTPRequestHandler):
         return self.send_json({"error": "Not found"}, 404)
 
     def handle_upload(self, url):
-        name = parse_qs(url.query).get("name", ["fragments.fastq"])[0]
+        q = parse_qs(url.query)
+        name = q.get("name", ["fragments.fastq"])[0]
         name = re.sub(r"[^\w.\-]", "_", Path(name).name)[:80] or "fragments.fastq"
         length = int(self.headers.get("Content-Length", 0))
         if length <= 0:
             return self.send_json({"error": "Empty file"}, 400)
-        UPLOADS.mkdir(exist_ok=True)
-        up_id = uuid.uuid4().hex[:8]
-        path = UPLOADS / f"{up_id}_{name}"
+
+        key = q.get("key", [""])[0]            # set: this file is the answer genome
+        if key:
+            up_id = key[len("upload_"):]
+            if up_id not in uploads:
+                return self.send_json({"error": "Upload the fragments first"}, 400)
+        else:
+            up_id = uuid.uuid4().hex[:8]
+        folder = UPLOADS / up_id
+        folder.mkdir(parents=True, exist_ok=True)
+
+        # save the upload, unpacking .gz on the way (the assembler reads plain text)
+        raw = folder / ("incoming.gz" if name.endswith(".gz") else "incoming")
         remaining = length
-        with open(path, "wb") as f:
+        with open(raw, "wb") as f:
             while remaining > 0:
                 chunk = self.rfile.read(min(1 << 20, remaining))
                 if not chunk:
                     break
                 f.write(chunk)
                 remaining -= len(chunk)
-        uploads[up_id] = {"path": path, "name": name}
-        return self.send_json({"key": f"upload_{up_id}", "name": name,
+        plain_name = name[:-3] if name.endswith(".gz") else name
+        path = folder / (("answer_" if key else "reads_") + plain_name)
+        if raw.suffix == ".gz":
+            try:
+                with gzip.open(raw, "rb") as src, open(path, "wb") as dst:
+                    shutil.copyfileobj(src, dst, 1 << 20)
+            except OSError:
+                raw.unlink()
+                path.unlink(missing_ok=True)
+                return self.send_json({"error": f"{name} is not a valid .gz file"}, 400)
+            raw.unlink()
+        else:
+            raw.replace(path)
+
+        if key:
+            with open(path, "r", errors="replace") as f:
+                if not f.readline().startswith(">"):
+                    path.unlink()
+                    return self.send_json({"error": f"{name} is not a FASTA genome (must start with '>')"}, 400)
+            uploads[up_id]["answer"] = path
+        else:
+            uploads[up_id] = {"reads": path, "answer": None, "name": plain_name}
+        (folder / "meta.json").write_text(json.dumps({"name": uploads[up_id]["name"]}))
+        return self.send_json({"key": f"upload_{up_id}", "name": plain_name,
                                "preview": head_lines(path, 12)})
 
 
@@ -606,10 +654,13 @@ def main():
     build_assembler()
     # uploads from earlier sessions stay available
     if UPLOADS.exists():
-        for p in UPLOADS.iterdir():
-            if "_" in p.name:
-                up_id, name = p.name.split("_", 1)
-                uploads[up_id] = {"path": p, "name": name}
+        for folder in UPLOADS.iterdir():
+            reads = list(folder.glob("reads_*")) if folder.is_dir() else []
+            if not reads:
+                continue
+            answers = list(folder.glob("answer_*"))
+            uploads[folder.name] = {"reads": reads[0], "answer": answers[0] if answers else None,
+                                    "name": reads[0].name[len("reads_"):]}
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     print(f"Virus Genome Assembler dashboard: http://localhost:{port}")
     print("Press Ctrl+C to stop.")

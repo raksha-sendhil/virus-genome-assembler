@@ -26,6 +26,20 @@ The real fragment files (60-100 MB each) are not stored in this repository.
 `demo.sh` and `get_sample.sh` download them from the European Nucleotide
 Archive (ENA) the first time a sample is used.
 
+## Web dashboard
+
+```bash
+python3 server.py                  # in WSL, from this folder; then open http://localhost:8000
+```
+
+`server.py` (Python standard library only) builds `./assembler`, serves the
+dashboard in `web/`, and runs the real assembler when you press **Run
+assembly**. Pick any of the nine real samples, the simulated viruses or the
+toy example; change k, the typo threshold and the strands; and see the scores,
+the k-mer histogram, the coverage track, the contigs and the full console
+output. To assemble a sample the project has never seen, upload its fragments
+together with its answer genome: four are ready in [demo/](demo/README.md).
+
 ---
 
 ## 1. Problem statement
