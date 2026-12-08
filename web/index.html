@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Virus Genome Assembler</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2 15c6.667-6 13.333 0 20-6" />
+              <path d="M9 22c1.798-1.998 2.518-3.995 2.807-5.993" />
+              <path d="M15 2c-1.798 1.998-2.518 3.995-2.807 5.993" />
+              <path d="m17 6-2.5-2.5" />
+              <path d="m14 8-1-1" />
+              <path d="m7 18 2.5 2.5" />
+              <path d="m3.5 14.5.5.5" />
+              <path d="m20 9 .5.5" />
+              <path d="m6.5 12.5 1 1" />
+              <path d="m16.5 10.5 1 1" />
+              <path d="m10 16 1.5 1.5" />
+            </svg>
+          </span>
+          <span class="brand-title">Virus Genome Assembler</span>
+        </div>
+
+        <span class="sample-pill mono" id="header-sample-pill">ERR4204296</span>
+        <span class="status-text" id="header-status-text">
+          <span class="status-dot"></span>
+          <span id="header-status-label">Assembly complete · 2.55 s</span>
+        </span>
+      </div>
+
+      <nav class="topbar-nav" aria-label="Primary pages">
+        <button class="nav-tab active" data-page="dashboard">Dashboard</button>
+        <button class="nav-tab" data-page="samples">Samples &amp; Input</button>
+        <button class="nav-tab" data-page="alignment">Alignment &amp; Histogram</button>
+        <button class="nav-tab" data-page="contigs">Contigs &amp; Console</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button class="btn-primary" id="download-fasta-btn">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="7 10 12 15 17 10" />
+            <line x1="12" y1="15" x2="12" y2="3" />
+          </svg>
+          Download contigs.fasta
+        </button>
+      </div>
+    </header>
+
+    <!-- PAGE 1: DASHBOARD (Clean, Decluttered, Middle Graph Preserved) -->
+    <main class="page active" id="page-dashboard">
+      <div class="dashboard-layout">
+        <!-- Streamlined Left Sidebar -->
+        <aside class="sidebar">
+          <div class="sidebar-section">
+            <label class="section-label">Data source</label>
+            <div class="segmented-control" id="mode-toggle">
+              <button class="seg-btn active" data-mode="real">Real samples</button>
+              <button class="seg-btn" data-mode="simulated">Simulated</button>
+            </div>
+          </div>
+
+          <div class="sidebar-section">
+            <label class="section-label" for="sample-select">Active sample</label>
+            <div class="sample-card-select">
+              <select id="sample-select" class="select-input mono"></select>
+              <div class="sample-meta" id="sidebar-sample-meta">United Kingdom 2020-03-29</div>
+              <div class="sample-quick-stats">
+                <div>
+                  <span class="mini-label">READS</span>
+                  <span class="mini-val mono" id="sidebar-reads">147,184</span>
+                </div>
+                <div>
+                  <span class="mini-label">COVERAGE</span>
+                  <span class="mini-val mono" id="sidebar-coverage">730x</span>
+                </div>
+              </div>
+            </div>
+            <button class="link-btn" id="goto-samples-btn">Browse all samples &amp; raw input →</button>
+          </div>
+
+          <div class="sidebar-section">
+            <label class="section-label">Parameters</label>
+
+            <div class="param-row">
+              <div>
+                <div class="param-name">k-mer size</div>
+                <div class="param-flag mono">-k</div>
+              </div>
+              <div class="stepper-input">
+                <button type="button" class="step-btn" data-param="k" data-delta="-2">−</button>
+                <span class="step-val mono" id="param-k-val">31</span>
+                <button type="button" class="step-btn" data-param="k" data-delta="2">+</button>
+              </div>
+            </div>
+
+            <div class="param-row">
+              <div>
+                <div class="param-name">Min count</div>
+                <div class="param-flag mono">-min</div>
+              </div>
+              <div class="min-count-box">
+                <button type="button" class="auto-badge active" id="param-min-auto">Auto</button>
+                <input type="number" id="param-min-val" class="mini-number mono" value="57" min="1" max="500" />
+              </div>
+            </div>
+
+            <div class="param-row">
+              <div>
+                <div class="param-name">Strands</div>
+                <div class="param-flag mono">-strands</div>
+              </div>
+              <button type="button" class="pill-toggle mono" id="param-strands-btn">Both (2)</button>
+            </div>
+
+            <!-- Simulated-only parameters -->
+            <div class="sim-params hidden" id="sim-params-group">
+              <div class="param-row">
+                <div>
+                  <div class="param-name">Read length</div>
+                  <div class="param-flag mono">-len</div>
+                </div>
+                <input type="number" id="param-len-val" class="mini-number mono" value="150" min="50" max="300" />
+              </div>
+              <div class="param-row">
+                <div>
+                  <div class="param-name">Error rate</div>
+                  <div class="param-flag mono">-err</div>
+                </div>
+                <input type="number" id="param-err-val" class="mini-number mono" value="0.01" step="0.005" min="0" max="0.1" />
+              </div>
+            </div>
+          </div>
+
+          <button class="btn-primary btn-run" id="run-assembly-btn">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+              <polygon points="5 3 19 12 5 21 5 3" />
+            </svg>
+            Run assembly
+          </button>
+        </aside>
+
+        <!-- Clean Main Dashboard Area -->
+        <section class="main-content">
+          <!-- 4 KPI Cards -->
+          <div class="kpi-grid">
+            <div class="card kpi-card">
+              <div class="kpi-label">GENOME RECOVERED</div>
+              <div class="kpi-value" id="kpi-recovered">99.97<span class="kpi-unit">%</span></div>
+              <div class="kpi-sub mono" id="kpi-recovered-sub">29,846 of 29,856 bp</div>
+            </div>
+            <div class="card kpi-card">
+              <div class="kpi-label">LETTER IDENTITY</div>
+              <div class="kpi-value" id="kpi-identity">99.87<span class="kpi-unit">%</span></div>
+              <div class="kpi-sub mono" id="kpi-identity-sub">40 diffs in 30,164 bp</div>
+            </div>
+            <div class="card kpi-card">
+              <div class="kpi-label">CONTIGS</div>
+              <div class="kpi-value" id="kpi-contigs">17 <span class="kpi-unit-text">pieces</span></div>
+              <div class="kpi-sub mono" id="kpi-contigs-sub">Longest 9,417 · N50 7,540</div>
+            </div>
+            <div class="card kpi-card">
+              <div class="kpi-label">RUNTIME</div>
+              <div class="kpi-value" id="kpi-runtime">2.55 <span class="kpi-unit-text">s</span></div>
+              <div class="kpi-sub mono" id="kpi-runtime-sub">730x coverage</div>
+            </div>
+          </div>
+
+          <!-- 7-Stage Pipeline Bar -->
+          <div class="pipeline-bar" id="pipeline-bar" role="tablist" aria-label="7 assembly stages">
+            <!-- Populated by JS -->
+          </div>
+
+          <!-- Middle Graph Card (Preserved!) -->
+          <div class="card graph-card">
+            <div class="graph-header">
+              <div class="graph-title-group">
+                <span class="stage-num mono" id="graph-stage-num">05</span>
+                <h2 class="graph-title" id="graph-stage-title">Build de Bruijn graph</h2>
+                <span class="graph-time mono" id="graph-stage-time">0.014 s</span>
+              </div>
+              <div class="graph-metrics mono">
+                <span>NODES <strong id="g-nodes">59,730</strong></span>
+                <span>EDGES <strong id="g-edges">59,726</strong></span>
+                <span>START-LIKE <strong id="g-start">30</strong></span>
+                <span>END-LIKE <strong id="g-end">30</strong></span>
+                <span>BRANCHING <strong id="g-branch">13</strong></span>
+              </div>
+            </div>
+
+            <div class="graph-body">
+              <!-- Left: Interactive de Bruijn Graph Canvas + Sequence Strip -->
+              <div class="graph-canvas-wrap">
+                <div class="graph-subbar">
+                  <span class="toy-badge mono">TOY EXAMPLE · ACGTTGCA · K = 3</span>
+                  <span class="toy-counts mono">7 nodes · 6 edges</span>
+                </div>
+
+                <div class="svg-stage">
+                  <svg id="debruijn-svg" viewBox="0 0 760 250" width="100%" height="100%" aria-label="de Bruijn graph visualization"></svg>
+                </div>
+
+                <div class="sequence-strip">
+                  <div class="strip-row">
+                    <span class="strip-label mono">SEQUENCE</span>
+                    <div class="tile-row" id="seq-tiles"></div>
+                  </div>
+                  <div class="strip-row">
+                    <span class="strip-label mono">3-MERS</span>
+                    <div class="tile-row" id="kmer-pills"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Right: Traversal & Hierholzer Stack Panel -->
+              <aside class="traversal-panel">
+                <div class="traversal-top">
+                  <span class="panel-label">TRAVERSAL</span>
+                  <span class="k-badge mono">k = 3</span>
+                </div>
+
+                <div class="current-edge-card">
+                  <div class="edge-kmer mono" id="trav-kmer">TTG</div>
+                  <div class="edge-meta">
+                    <span class="mono" id="trav-arrow">TT → TG</span>
+                    <span class="mono" id="trav-progress">edge 4 of 6</span>
+                  </div>
+                </div>
+
+                <div class="traversal-block">
+                  <div class="panel-label">EMITTED SO FAR</div>
+                  <div class="emitted-tiles" id="emitted-tiles"></div>
+                </div>
+
+                <div class="traversal-block stack-block">
+                  <div class="panel-label">STACK, TOP FIRST</div>
+                  <div class="stack-list mono" id="stack-list"></div>
+                </div>
+
+                <div class="traversal-controls">
+                  <div class="control-pair">
+                    <button class="btn-secondary" id="prev-edge-btn">← Previous edge</button>
+                    <button class="btn-primary" id="next-edge-btn">Next edge →</button>
+                  </div>
+                  <button class="btn-ghost" id="reset-walk-btn">↺ Reset walk</button>
+                </div>
+              </aside>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- PAGE 2: SAMPLES & RAW INPUT -->
+    <main class="page" id="page-samples">
+      <div class="page-container">
+        <div class="page-header">
+          <div>
+            <h1>Samples &amp; Raw Input</h1>
+            <p>Select a real patient sample from ENA (COG-UK), run a simulated virus genome, or inspect raw FASTQ reads.</p>
+          </div>
+          <div class="page-header-actions">
+            <label class="btn-secondary upload-label">
+              + Upload FASTQ / FASTA
+              <input type="file" id="custom-file-input" accept=".fastq,.fq,.fasta,.fa,.txt" hidden />
+            </label>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card section-card">
+            <div class="card-title-row">
+              <h3>Recommended Real Samples (SARS-CoV-2)</h3>
+              <span class="badge-soft">ENA / COG-UK 2020</span>
+            </div>
+            <div class="sample-list" id="recommended-list"></div>
+
+            <div class="card-title-row mt-24">
+              <h3>Edge Cases &amp; Other Viruses</h3>
+              <span class="badge-soft">Stress tests</span>
+            </div>
+            <div class="sample-list" id="edge-other-list"></div>
+          </div>
+
+          <div class="card section-card">
+            <div class="card-title-row">
+              <h3>Raw Input Inspector</h3>
+              <span class="mono muted" id="raw-sample-label">ERR4204296.fastq</span>
+            </div>
+            <p class="helper-text">Each FASTQ fragment is 4 lines: read name, DNA letters, <code>+</code>, and quality scores. The assembler only reads line 2.</p>
+            <pre class="code-box mono" id="raw-fastq-preview"></pre>
+
+            <div class="card-title-row mt-24">
+              <h3>Reference Genome (FASTA)</h3>
+              <span class="mono muted" id="raw-fasta-label">ERR4204296.consensus.fasta</span>
+            </div>
+            <pre class="code-box mono" id="raw-fasta-preview"></pre>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- PAGE 3: ALIGNMENT & HISTOGRAM -->
+    <main class="page" id="page-alignment">
+      <div class="page-container">
+        <div class="page-header">
+          <div>
+            <h1>Alignment &amp; k-mer Histogram</h1>
+            <p>Inspect how typo filtering separates sequencing noise from true coverage, and where contigs align on the reference.</p>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card section-card">
+            <div class="card-title-row">
+              <h3>k-mer Frequency Histogram</h3>
+              <span class="badge-maroon mono" id="hist-threshold-badge">Threshold: min = 57</span>
+            </div>
+            <p class="helper-text" id="hist-summary-text">1,490,594 distinct 31-mers · 29,863 kept · 1,460,731 removed as typos</p>
+            <div class="histogram-wrap" id="histogram-chart"></div>
+          </div>
+
+          <div class="card section-card">
+            <div class="card-title-row">
+              <h3>Reference Genome Coverage Track</h3>
+              <span class="badge-soft mono" id="align-fraction-badge">99.97% recovered</span>
+            </div>
+            <p class="helper-text">Horizontal map of the reference genome showing aligned contigs, missing stretches, and single-letter differences (SNPs).</p>
+
+            <div class="genome-track-box" id="genome-track-box"></div>
+
+            <div class="diff-grid mt-24">
+              <div>
+                <h4 class="sub-heading">Single-Letter Differences (SNPs)</h4>
+                <div class="chip-list mono" id="snp-list"></div>
+              </div>
+              <div>
+                <h4 class="sub-heading">Missing Stretches (Gaps)</h4>
+                <div class="chip-list mono" id="gap-list"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- PAGE 4: CONTIGS & CONSOLE -->
+    <main class="page" id="page-contigs">
+      <div class="page-container">
+        <div class="page-header">
+          <div>
+            <h1>Contigs &amp; Console Output</h1>
+            <p>Explore the assembled DNA contigs sorted by length and view the 7-stage terminal output from <code>assembler.c</code>.</p>
+          </div>
+          <div class="page-header-actions">
+            <button class="btn-secondary" id="copy-console-btn">Copy console log</button>
+          </div>
+        </div>
+
+        <div class="two-col-grid">
+          <div class="card section-card">
+            <div class="card-title-row">
+              <h3>Assembled Contigs</h3>
+              <span class="badge-soft mono" id="contigs-count-badge">17 contigs · N50 7,540</span>
+            </div>
+            <div class="contig-list" id="contig-list"></div>
+          </div>
+
+          <div class="card section-card">
+            <div class="card-title-row">
+              <h3>7-Stage Terminal Output</h3>
+              <span class="mono muted" id="console-runtime-label">Total time: 2.547 s</span>
+            </div>
+            <pre class="code-box console-box mono" id="console-output"></pre>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script src="data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
