@@ -59,6 +59,8 @@
       </div>
     </header>
 
+    <div class="notice hidden" id="notice" role="status"></div>
+
     <!-- PAGE 1: DASHBOARD (Clean, Decluttered, Middle Graph Preserved) -->
     <main class="page active" id="page-dashboard">
       <div class="dashboard-layout">
@@ -132,7 +134,7 @@
                   <div class="param-name">Read length</div>
                   <div class="param-flag mono">-len</div>
                 </div>
-                <input type="number" id="param-len-val" class="mini-number mono" value="150" min="50" max="300" />
+                <input type="number" id="param-len-val" class="mini-number mono" value="100" min="32" max="1000" />
               </div>
               <div class="param-row">
                 <div>
@@ -140,6 +142,20 @@
                   <div class="param-flag mono">-err</div>
                 </div>
                 <input type="number" id="param-err-val" class="mini-number mono" value="0.01" step="0.005" min="0" max="0.1" />
+              </div>
+              <div class="param-row">
+                <div>
+                  <div class="param-name">Coverage</div>
+                  <div class="param-flag mono">-cov</div>
+                </div>
+                <input type="number" id="param-cov-val" class="mini-number mono" value="20" step="5" min="1" max="2000" />
+              </div>
+              <div class="param-row">
+                <div>
+                  <div class="param-name">Seed</div>
+                  <div class="param-flag mono">-seed</div>
+                </div>
+                <input type="number" id="param-seed-val" class="mini-number mono" value="42" min="0" />
               </div>
             </div>
           </div>
@@ -383,6 +399,7 @@
               <h3>7-Stage Terminal Output</h3>
               <span class="mono muted" id="console-runtime-label">Total time: 2.547 s</span>
             </div>
+            <div class="command-line mono" id="console-command"></div>
             <pre class="code-box console-box mono" id="console-output"></pre>
           </div>
         </div>

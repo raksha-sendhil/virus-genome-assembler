@@ -33,14 +33,28 @@ if [ -s "$run.fastq" ]; then
     echo "Fragments of $run already downloaded."
 else
     echo "Downloading fragments of $run ..."
+    # Download each file whole (retrying if the connection drops), check it,
+    # and only then unpack it, so a broken download never looks finished.
+    fetch() {   # fetch URL: append the unpacked file to $run.fastq.part
+        curl -fsS --retry 5 --retry-all-errors --retry-delay 3 "https://$1" -o "$run.gz.part" &&
+        gzip -t "$run.gz.part" && gzip -dc "$run.gz.part" >> "$run.fastq.part"
+    }
+    rm -f "$run.fastq.part" "$run.gz.part"
+    ok=1
     for f in $(echo "$files" | tr ';' ' '); do
         case "$f" in
-            *_1.fastq.gz|*_2.fastq.gz) curl -sS "https://$f" | gzip -dc >> "$run.fastq" ;;
+            *_1.fastq.gz|*_2.fastq.gz) fetch "$f" || ok=0 ;;
         esac
     done
-    if [ ! -s "$run.fastq" ]; then          # single-file run
-        curl -sS "https://$(echo "$files" | cut -d';' -f1)" | gzip -dc > "$run.fastq"
+    if [ $ok = 1 ] && [ ! -s "$run.fastq.part" ]; then   # single-file run
+        fetch "$(echo "$files" | cut -d';' -f1)" || ok=0
     fi
+    rm -f "$run.gz.part"
+    if [ $ok = 0 ] || [ ! -s "$run.fastq.part" ]; then
+        rm -f "$run.fastq.part"
+        echo "Download of $run failed (network problem?). Try again."; exit 1
+    fi
+    mv "$run.fastq.part" "$run.fastq"
 fi
 
 # 3. Find the official genome for the same sample (COG-UK assembly if there is one)

@@ -12,3 +12,8 @@ data/real/*.fastq
 
 # local editor / Claude Code settings
 .claude/
+
+# written by server.py (web dashboard)
+/runs/
+/uploads/
+__pycache__/
