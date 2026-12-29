@@ -1519,3 +1519,7 @@ html, body {
   font-size: 10px;
   fill: var(--text-subtle);
 }
+
+#real-graph-svg .piece-hit.error-hit {
+  stroke-width: 8;
+}

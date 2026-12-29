@@ -719,7 +719,8 @@
     const linkLayer = layer('links');
     const spurLayer = layer('spurs');
     const barLayer = layer('bars');
-    const hitLayer = layer('hits');
+    const errorHitLayer = layer('hits-errors');   // under the bars' hover areas,
+    const hitLayer = layer('hits');               // so hovering a bar always shows the bar
     const dotLayer = layer('dots');
     const labelLayer = layer('labels');
     const axisLayer = layer('axis');
@@ -790,7 +791,7 @@
         class: 'piece', d, stroke: '#94a3b8', 'stroke-width': p.jump ? 1.2 : 2,
         'stroke-dasharray': '4 3', 'stroke-opacity': p.jump ? 0.45 : 0.9
       }, spurLayer);
-      p.hit = el('path', { class: 'piece-hit', d }, hitLayer);
+      p.hit = el('path', { class: 'piece-hit error-hit', d }, errorHitLayer);
       later.push(p.el);
     });
 
