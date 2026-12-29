@@ -838,13 +838,27 @@
       'Bars joined by a line meet at the same node; a filled dot is a fork, a hollow dot a dead end, and grey dashed lines are error branches that are not in the genome. Empty stretches of the axis are parts of the genome no bar covers. Hover a bar for its letters.' +
       (loose ? ` ${fnum(loose)} error stretch${loose === 1 ? ' is' : 'es are'} not attached to any bar and not drawn.` : '');
 
-    // hover
-    pieces.forEach((p) => {
-      if (!p.hit) return;
-      p.hit.addEventListener('mouseenter', (e) => hoverPiece(p, e, true));
-      p.hit.addEventListener('mousemove', (e) => moveTooltip(e));
-      p.hit.addEventListener('mouseleave', (e) => hoverPiece(p, e, false));
-    });
+    // hover: look at everything under the pointer and always prefer a bar
+    // over an error line, so a bar can never be mistaken for an error branch
+    pieces.forEach((p) => { if (p.hit) p.hit.piece = p; });
+    let hovered = null;
+    svg.onmousemove = (e) => {
+      const under = document.elementsFromPoint(e.clientX, e.clientY);
+      const hit = under.find((x) => x.piece && !x.piece.jump && x.piece.placed) ||
+        under.find((x) => x.piece);
+      const p = hit ? hit.piece : null;
+      if (p !== hovered) {
+        if (hovered) hoverPiece(hovered, e, false);
+        hovered = p;
+        if (p) hoverPiece(p, e, true);
+      } else if (p) {
+        moveTooltip(e);
+      }
+    };
+    svg.onmouseleave = (e) => {
+      if (hovered) hoverPiece(hovered, e, false);
+      hovered = null;
+    };
 
     // grow the bars in, left to right, then show the rest
     if (animate) {
@@ -868,6 +882,7 @@
       p.el.classList.toggle('hover', on);
       const tip = $('graph-tooltip');
       if (!on) { tip.classList.add('hidden'); return; }
+      tip.dataset.piece = p.placed ? 'bar' : 'error';
       tip.innerHTML = p.placed
         ? `<strong>${fnum(p.len)} letters</strong><br>genome positions ${fnum(p.start + 1)}–${fnum(p.end)}<br><span class="mono">${esc(p.seq)}…</span>`
         : `<strong>${fnum(p.len)} letters</strong> · not found in the genome<br>a branch made of leftover sequencing errors<br><span class="mono">${esc(p.seq)}${p.len > p.seq.length ? '…' : ''}</span>`;
