@@ -657,236 +657,202 @@
       return;
     }
 
-    const errorsShown = g.shown - g.inGenome;
     $('real-graph-counts').textContent =
-      `${fnum(g.total)} stretch${g.total === 1 ? '' : 'es'} · ${fnum(g.inGenome)} found in the genome · ` +
-      `${fnum(errorsShown)} not in the genome (error branches)${g.total > g.shown ? ` · ${fnum(g.shown)} longest drawn` : ''}`;
-    $('real-graph-note').textContent =
-      'Each line is one straight stretch (unitig) of this run\'s real de Bruijn graph: chains of nodes with one arrow in and one out are collapsed into a single line, so every fork and dead end is kept. ' +
-      'Both DNA strands are merged, so each stretch appears once. Hover a line for its length, position and letters.' +
-      (g.total > g.shown ? ` Showing the ${fnum(g.shown)} longest of ${fnum(g.total)} stretches.` : '');
+      `${fnum(g.total)} stretch${g.total === 1 ? '' : 'es'} · ${fnum(g.foundTotal)} found in the genome · ` +
+      `${fnum(g.errorTotal)} not in the genome (error branches)${g.total > g.shown ? ` · ${fnum(g.shown)} drawn` : ''}`;
 
+    // ---- layout, like a genome browser: x = position in the genome ----
     const W = 1000;
-    const H = 420;
+    const X0 = 40;
+    const X1 = 960;
+    const LANE_H = 36;
+    const TOP = 40;
+    const MAX_LANES = 10;
+    const gx = (v) => X0 + (v / g.genomeLen) * (X1 - X0);
     const maxLen = Math.max(...g.pieces.map((p) => p.len));
-    const junctions = new Map();
-    const junction = (id) => {
-      if (!junctions.has(id)) junctions.set(id, { id, x: 0, y: 0, vx: 0, vy: 0, deg: 0, fsum: 0, fn: 0 });
-      return junctions.get(id);
-    };
 
-    const pieces = g.pieces.map((p) => {
-      const A = junction(p.a);
-      const B = junction(p.b);
-      A.deg += 1;
-      B.deg += 1;
-      const placed = p.start !== null;
-      if (placed) {
-        const fs = p.start / g.genomeLen;
-        const fe = p.end / g.genomeLen;
-        A.fsum += p.flip ? fe : fs; A.fn += 1;
-        B.fsum += p.flip ? fs : fe; B.fn += 1;
+    const pieces = g.pieces.map((p) => ({ ...p, placed: p.start !== null }));
+    const degree = {};
+    pieces.forEach((p) => {
+      degree[p.a] = (degree[p.a] || 0) + 1;
+      degree[p.b] = (degree[p.b] || 0) + 1;
+    });
+
+    // stretches found in the genome become bars under their positions;
+    // overlapping ones (alternative paths at a fork) go on further rows
+    const bars = pieces.filter((p) => p.placed).sort((a, b) => a.start - b.start || b.len - a.len);
+    const laneEnd = [];
+    bars.forEach((p) => {
+      p.x1 = gx(p.start);
+      p.x2 = Math.max(gx(p.end), p.x1 + 3);
+      let lane = laneEnd.findIndex((e) => e <= p.x1 + 4);   // neighbours share k-1 letters
+      if (lane === -1) {
+        if (laneEnd.length < MAX_LANES) { lane = laneEnd.length; laneEnd.push(0); }
+        else lane = laneEnd.indexOf(Math.min(...laneEnd));
       }
-      return {
-        ...p, A, B, placed,
-        // placed stretches are as long as the part of the genome they cover;
-        // error branches are short spurs
-        rest: placed ? Math.max(18, (p.len / g.genomeLen) * (W - 80)) : 16 + 7 * Math.log(p.len),
-        width: 1.6 + 4.2 * (Math.log(p.len) / Math.log(Math.max(maxLen, 3))),
-        color: placed ? genomeColor((p.start + p.len / 2) / g.genomeLen) : '#94a3b8'
-      };
+      laneEnd[lane] = p.x2;
+      p.y = TOP + lane * LANE_H;
+      p.width = 4 + 6 * (Math.log(p.len) / Math.log(Math.max(maxLen, 3)));
+      p.color = genomeColor((p.start + p.len / 2) / g.genomeLen);
     });
 
-    // lines between the same two junctions are curved apart (bubbles)
-    const pairCount = {};
-    pieces.forEach((p) => {
-      const key = [p.a, p.b].sort().join('|');
-      p.pairIndex = pairCount[key] = (pairCount[key] ?? -1) + 1;
+    // where each junction appears (a junction is the end of one or more bars)
+    const points = {};
+    const addPoint = (id, x, y) => { (points[id] = points[id] || []).push({ x, y }); };
+    bars.forEach((p) => {
+      const startJ = p.flip ? p.b : p.a;
+      const endJ = p.flip ? p.a : p.b;
+      addPoint(startJ, p.x1, p.y);
+      addPoint(endJ, p.x2, p.y);
     });
-    pieces.forEach((p) => {
-      const n = pairCount[[p.a, p.b].sort().join('|')] + 1;
-      p.bend = n > 1 ? (p.pairIndex - (n - 1) / 2) * 42 : 0;
-    });
+    const firstPoint = (id) => (points[id] ? points[id][0] : null);
 
-    // junctions of placed stretches sit at their genome position (x axis =
-    // genome, left = start); error branches hang off wherever they attach
-    const nodes = [...junctions.values()];
-    const gx = (f) => 40 + f * (W - 80);
-    nodes.forEach((n) => {
-      n.target = n.fn ? gx(n.fsum / n.fn) : null;
-      n.hub = false;
-      n.x = n.target ?? gx(Math.random());
-      n.y = H / 2 + (Math.random() - 0.5) * (n.fn ? 10 : 60);
-    });
-    // an unplaced junction where several error stretches meet ("hub") is
-    // lifted above the chain, at the average position of what it joins
-    nodes.forEach((n) => {
-      if (n.target !== null || n.deg < 2) return;
-      const xs = pieces.filter((p) => p.A === n || p.B === n)
-        .map((p) => (p.A === n ? p.B : p.A).target).filter((x) => x !== null);
-      if (!xs.length) return;
-      n.target = xs.reduce((a, b) => a + b, 0) / xs.length;
-      n.hub = true;
-      n.x = n.target;
-      n.y = H / 2 - 120;
-    });
-    // error stretches to a hub, or joining two far-apart places, are drawn faintly
-    pieces.forEach((p) => {
-      if (!p.placed && (p.A.hub || p.B.hub)) { p.jump = true; return; }
-      p.jump = !p.placed && p.A.target !== null && p.B.target !== null &&
-        Math.abs(p.A.target - p.B.target) > 60;
-      if (p.jump) p.bend = -Math.min(160, 30 + Math.abs(p.A.target - p.B.target) * 0.18);
-    });
-    pieces.forEach((p) => {        // start a spur next to the junction it hangs from
-      if (p.placed) return;
-      const anchor = p.A.target !== null ? p.A : p.B.target !== null ? p.B : null;
-      const free = anchor === p.A ? p.B : p.A;
-      if (anchor && free.target === null) {
-        free.x = anchor.x + (Math.random() - 0.5) * 30;
-        free.y = anchor.y + (Math.random() < 0.5 ? -1 : 1) * (20 + Math.random() * 30);
-      }
-    });
-
-    // SVG elements (created once, moved every frame)
+    // ---- draw ----
     const NS = 'http://www.w3.org/2000/svg';
-    const layer = (cls) => { const el = document.createElementNS(NS, 'g'); el.setAttribute('class', cls); svg.appendChild(el); return el; };
-    const lineLayer = layer('lines');
+    const el = (tag, attrs, parent) => {
+      const e = document.createElementNS(NS, tag);
+      Object.entries(attrs).forEach(([k, v]) => e.setAttribute(k, v));
+      parent.appendChild(e);
+      return e;
+    };
+    const layer = (cls) => el('g', { class: cls }, svg);
+    const linkLayer = layer('links');
+    const spurLayer = layer('spurs');
+    const barLayer = layer('bars');
     const hitLayer = layer('hits');
     const dotLayer = layer('dots');
-    const axisLayer = layer('axis');
     const labelLayer = layer('labels');
-    const labelled = new Set(pieces.filter((p) => p.len >= 500).sort((a, b) => b.len - a.len).slice(0, 6));
+    const axisLayer = layer('axis');
+    const later = [];            // drawn after the bars have grown in
+    let maxY = TOP + (laneEnd.length - 1) * LANE_H;
+    let minY = TOP;
 
-    pieces.forEach((p) => {
-      p.el = document.createElementNS(NS, 'path');
-      p.el.setAttribute('class', 'piece');
-      p.el.setAttribute('stroke', p.color);
-      p.el.setAttribute('stroke-width', p.width.toFixed(2));
-      if (!p.placed) p.el.setAttribute('stroke-dasharray', '4 4');
-      if (p.jump) {
-        p.el.setAttribute('stroke-opacity', '0.4');
-        p.el.setAttribute('stroke-width', '1.2');
+    // connectors: the same junction at the end of two bars
+    Object.values(points).forEach((list) => {
+      for (let i = 1; i < list.length; i += 1) {
+        const [a, b] = [list[0], list[i]];
+        if (Math.abs(a.x - b.x) < 2 && Math.abs(a.y - b.y) < 2) continue;
+        const midX = (a.x + b.x) / 2;
+        later.push(el('path', {
+          d: `M ${a.x} ${a.y} C ${midX} ${a.y}, ${midX} ${b.y}, ${b.x} ${b.y}`,
+          fill: 'none', stroke: '#64748b', 'stroke-width': 1.3, 'stroke-opacity': 0.7
+        }, linkLayer));
       }
-      lineLayer.appendChild(p.el);
-      p.hit = document.createElementNS(NS, 'path');
-      p.hit.setAttribute('class', 'piece-hit');
-      hitLayer.appendChild(p.hit);
+    });
+
+    // bars
+    bars.forEach((p) => {
+      p.el = el('line', {
+        class: 'piece', x1: p.x1, y1: p.y, x2: p.x2, y2: p.y,
+        stroke: p.color, 'stroke-width': p.width.toFixed(2)
+      }, barLayer);
+      p.hit = el('line', { class: 'piece-hit', x1: p.x1, y1: p.y, x2: p.x2, y2: p.y }, hitLayer);
+      if (animate) {
+        const len = p.x2 - p.x1;
+        p.el.style.strokeDasharray = `${len} ${len}`;
+        p.el.style.strokeDashoffset = `${len}`;
+        p.el.style.transition = `stroke-dashoffset 0.6s ease-out ${(((p.x1 - X0) / (X1 - X0)) * 0.9).toFixed(2)}s`;
+      }
+    });
+
+    // error branches: a short grey spur where they attach, or a faint arc
+    // when they join two places far apart
+    const spurCount = {};
+    let loose = 0;
+    pieces.filter((p) => !p.placed).forEach((p) => {
+      const pa = firstPoint(p.a);
+      const pb = firstPoint(p.b);
+      let d;
+      if (pa && pb && Math.hypot(pa.x - pb.x, pa.y - pb.y) > 30) {
+        const top = Math.min(pa.y, pb.y) - 26 - Math.min(60, Math.abs(pa.x - pb.x) * 0.08);
+        minY = Math.min(minY, top);
+        d = `M ${pa.x} ${pa.y} Q ${(pa.x + pb.x) / 2} ${top} ${pb.x} ${pb.y}`;
+        p.jump = true;
+      } else if (pa || pb) {
+        const at = pa || pb;
+        const key = `${at.x.toFixed(0)},${at.y}`;
+        const k = spurCount[key] = (spurCount[key] ?? -1) + 1;
+        const len = 22 + 7 * Math.log(p.len);
+        const angle = (Math.PI / 2) * (0.55 + 0.15 * (Math.floor(k / 2) % 3)) * (k % 2 ? -1 : 1);
+        const ex = at.x + Math.cos(angle) * len * 0.5;
+        const ey = at.y + Math.sin(angle) * len + (k % 2 ? -4 : 4);
+        maxY = Math.max(maxY, ey);
+        minY = Math.min(minY, ey);
+        d = `M ${at.x} ${at.y} L ${ex} ${ey}`;
+        if ((degree[pa ? p.b : p.a] || 0) === 1) {
+          later.push(el('circle', { cx: ex, cy: ey, r: 2.6, fill: '#fff', stroke: '#94a3b8', 'stroke-width': 1.3 }, dotLayer));
+        }
+      } else {
+        loose += 1;
+        return;
+      }
+      p.el = el('path', {
+        class: 'piece', d, stroke: '#94a3b8', 'stroke-width': p.jump ? 1.2 : 2,
+        'stroke-dasharray': '4 3', 'stroke-opacity': p.jump ? 0.45 : 0.9
+      }, spurLayer);
+      p.hit = el('path', { class: 'piece-hit', d }, hitLayer);
+      later.push(p.el);
+    });
+
+    // junction dots: filled = fork, hollow = dead end
+    Object.entries(points).forEach(([id, list]) => {
+      const deg = degree[id] || 0;
+      if (deg === 2) return;
+      const { x, y } = list[0];
+      later.push(el('circle', {
+        cx: x, cy: y, r: deg >= 3 ? 4.2 : 3,
+        fill: deg >= 3 ? '#334155' : '#fff', stroke: '#334155', 'stroke-width': 1.5
+      }, dotLayer));
+    });
+
+    // labels on the longest bars
+    bars.filter((p) => p.len >= 500 && p.x2 - p.x1 > 40)
+      .sort((a, b) => b.len - a.len).slice(0, 8)
+      .forEach((p) => {
+        const t = el('text', {
+          class: 'piece-label', x: (p.x1 + p.x2) / 2, y: p.y - p.width / 2 - 5, 'text-anchor': 'middle'
+        }, labelLayer);
+        t.textContent = `${fnum(p.len)} bp`;
+        later.push(t);
+      });
+
+    // genome axis
+    const axisY = maxY + 30;
+    const step = niceStep(g.genomeLen);
+    let html = `<line x1="${X0}" y1="${axisY}" x2="${X1}" y2="${axisY}" stroke="#cbd5e1"/>`;
+    for (let v = 0; v <= g.genomeLen; v += step) {
+      const x = gx(v);
+      html += `<line x1="${x}" y1="${axisY}" x2="${x}" y2="${axisY + 5}" stroke="#94a3b8"/>` +
+        `<text x="${x}" y="${axisY + 17}" text-anchor="middle" class="axis-label">${fnum(v)}</text>`;
+    }
+    html += `<text x="${X1}" y="${axisY + 32}" text-anchor="end" class="axis-label">position in the genome (letters)</text>`;
+    axisLayer.innerHTML = html;
+    const vbH = axisY + 44 - (minY - 28);
+    svg.setAttribute('viewBox', `0 ${minY - 28} ${W} ${vbH}`);
+    const wrap = svg.parentElement;          // box height follows the graph's shape
+    wrap.style.height = `${Math.round(Math.max(180, Math.min(420, (wrap.clientWidth || 1000) * vbH / W)))}px`;
+
+    $('real-graph-note').textContent =
+      'Each bar is one straight stretch (unitig) of this run\'s real de Bruijn graph, drawn under the part of the genome it covers: chains of nodes with one arrow in and one out are collapsed into one bar, so every fork and dead end is kept. ' +
+      'Bars joined by a line meet at the same node; a filled dot is a fork, a hollow dot a dead end, and grey dashed lines are error branches that are not in the genome. Empty stretches of the axis are parts of the genome no bar covers. Hover a bar for its letters.' +
+      (loose ? ` ${fnum(loose)} error stretch${loose === 1 ? ' is' : 'es are'} not attached to any bar and not drawn.` : '');
+
+    // hover
+    pieces.forEach((p) => {
+      if (!p.hit) return;
       p.hit.addEventListener('mouseenter', (e) => hoverPiece(p, e, true));
       p.hit.addEventListener('mousemove', (e) => moveTooltip(e));
       p.hit.addEventListener('mouseleave', (e) => hoverPiece(p, e, false));
-      if (labelled.has(p)) {
-        p.label = document.createElementNS(NS, 'text');
-        p.label.setAttribute('class', 'piece-label');
-        p.label.setAttribute('text-anchor', 'middle');
-        p.label.textContent = `${fnum(p.len)} bp`;
-        labelLayer.appendChild(p.label);
-      }
-    });
-    nodes.forEach((n) => {
-      n.el = document.createElementNS(NS, 'circle');
-      n.el.setAttribute('r', n.deg >= 3 ? 4.5 : n.deg === 1 ? 3 : 3.5);
-      n.el.setAttribute('fill', n.deg === 1 ? '#ffffff' : '#475569');
-      n.el.setAttribute('stroke', '#475569');
-      n.el.setAttribute('stroke-width', '1.5');
-      dotLayer.appendChild(n.el);
     });
 
-    function pathFor(p) {
-      const { A, B } = p;
-      if (A === B) {                      // a stretch that starts and ends at one junction
-        const r = 10 + p.width * 2;
-        return `M ${A.x} ${A.y} c ${-r} ${-2.2 * r}, ${r} ${-2.2 * r}, 0 0`;
-      }
-      const mx = (A.x + B.x) / 2;
-      const my = (A.y + B.y) / 2;
-      const dx = B.x - A.x;
-      const dy = B.y - A.y;
-      const len = Math.hypot(dx, dy) || 1;
-      const cx = mx - (dy / len) * p.bend;
-      const cy = my + (dx / len) * p.bend;
-      p.mid = { x: (mx + cx) / 2, y: (my + cy) / 2 };
-      return `M ${A.x} ${A.y} Q ${cx} ${cy} ${B.x} ${B.y}`;
-    }
-
-    function draw() {
-      pieces.forEach((p) => {
-        const d = pathFor(p);
-        p.el.setAttribute('d', d);
-        p.hit.setAttribute('d', d);
-        if (p.label) {
-          const at = p.A === p.B ? { x: p.A.x, y: p.A.y - 30 } : p.mid;
-          p.label.setAttribute('x', at.x.toFixed(1));
-          p.label.setAttribute('y', (at.y - 7).toFixed(1));
-        }
-      });
-      nodes.forEach((n) => {
-        n.el.setAttribute('cx', n.x.toFixed(1));
-        n.el.setAttribute('cy', n.y.toFixed(1));
-      });
-      drawAxis();
-      fit();
-    }
-
-    // genome-position axis under the graph
-    function drawAxis() {
-      const y = Math.max(...nodes.map((n) => n.y)) + 34;
-      const step = niceStep(g.genomeLen);
-      let html = `<line x1="${gx(0)}" y1="${y}" x2="${gx(1)}" y2="${y}" stroke="#cbd5e1" stroke-width="1"/>`;
-      for (let v = 0; v <= g.genomeLen; v += step) {
-        const x = gx(v / g.genomeLen);
-        html += `<line x1="${x}" y1="${y}" x2="${x}" y2="${y + 5}" stroke="#94a3b8"/>` +
-          `<text x="${x}" y="${y + 17}" text-anchor="middle" class="axis-label">${fnum(v)}</text>`;
-      }
-      html += `<text x="${gx(1)}" y="${y + 31}" text-anchor="end" class="axis-label">position in the genome (letters)</text>`;
-      axisLayer.innerHTML = html;
-    }
-
-    function fit() {
-      let x0 = Infinity; let y0 = Infinity; let x1 = -Infinity; let y1 = -Infinity;
-      nodes.forEach((n) => { x0 = Math.min(x0, n.x); y0 = Math.min(y0, n.y); x1 = Math.max(x1, n.x); y1 = Math.max(y1, n.y); });
-      x0 = Math.min(x0, gx(0)); x1 = Math.max(x1, gx(1));
-      y1 += 40;                         // room for the axis
-      const pad = 30;
-      const w = Math.max(x1 - x0 + 2 * pad, 300);
-      const h = Math.max(y1 - y0 + 2 * pad, 200);
-      svg.setAttribute('viewBox', `${(x0 + x1) / 2 - w / 2} ${(y0 + y1) / 2 - h / 2} ${w} ${h}`);
-    }
-
-    // force layout: springs along stretches, junctions push apart, placed
-    // junctions are pulled towards their genome position (left to right)
-    function tick(alpha) {
-      for (let i = 0; i < nodes.length; i += 1) {
-        const a = nodes[i];
-        for (let j = i + 1; j < nodes.length; j += 1) {
-          const b = nodes[j];
-          let dx = a.x - b.x;
-          let dy = a.y - b.y;
-          let d2 = dx * dx + dy * dy;
-          if (d2 > 6400) continue;
-          if (d2 < 1) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; d2 = 1; }
-          const f = (260 / d2) * alpha;
-          a.vx += dx * f; a.vy += dy * f;
-          b.vx -= dx * f; b.vy -= dy * f;
-        }
-      }
-      pieces.forEach((p) => {
-        if (p.A === p.B || p.jump) return;
-        const dx = p.B.x - p.A.x;
-        const dy = p.B.y - p.A.y;
-        const d = Math.hypot(dx, dy) || 1;
-        const f = ((d - p.rest) / d) * 0.08 * alpha;
-        p.A.vx += dx * f; p.A.vy += dy * f;
-        p.B.vx -= dx * f; p.B.vy -= dy * f;
-      });
-      nodes.forEach((n) => {
-        if (n.target !== null) {         // stay at its genome position
-          n.x += (n.target - n.x) * 0.35;
-          n.vx *= 0.5;
-        }
-        const homeY = n.hub ? H / 2 - 120 : H / 2;
-        n.vy += (homeY - n.y) * (n.target !== null ? 0.05 : 0.004) * alpha;
-        n.vx *= 0.82; n.vy *= 0.82;
-        n.x += n.vx; n.y += n.vy;
+    // grow the bars in, left to right, then show the rest
+    if (animate) {
+      later.forEach((e) => { e.style.opacity = 0; e.style.transition = 'opacity 0.4s ease 1.3s'; });
+      layoutTimer = requestAnimationFrame(() => {
+        layoutTimer = requestAnimationFrame(() => {
+          bars.forEach((p) => { p.el.style.strokeDashoffset = '0'; });
+          later.forEach((e) => { e.style.opacity = ''; });
+        });
       });
     }
 
@@ -895,21 +861,6 @@
       const mag = 10 ** Math.floor(Math.log10(raw));
       return [1, 2, 5, 10].map((m) => m * mag).find((v) => v >= raw);
     }
-
-    const TICKS = 280;
-    if (!animate) {
-      for (let t = 0; t < TICKS; t += 1) tick(1 - t / TICKS);
-      draw();
-      return;
-    }
-    let t = 0;
-    const frame = () => {
-      for (let s = 0; s < 4 && t < TICKS; s += 1, t += 1) tick(1 - t / TICKS);
-      draw();
-      if (t < TICKS) layoutTimer = requestAnimationFrame(frame);
-    };
-    draw();
-    layoutTimer = requestAnimationFrame(frame);
 
     function hoverPiece(p, e, on) {
       svg.classList.toggle('has-hover', on);

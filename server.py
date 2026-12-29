@@ -55,7 +55,8 @@ ASSEMBLER = ROOT / ("assembler.exe" if os.name == "nt" else "assembler")
 KEEP_RUNS = 30                  # older run folders are deleted
 PREVIEW_CONTIGS = 100           # contigs sent to the page (all are in the download)
 PREVIEW_LETTERS = 240           # letters of each contig shown on the page
-GRAPH_LIMIT = 300               # longest unitigs drawn in the graph view
+GRAPH_BARS = 1500               # most unitigs found in the genome sent to the graph view
+GRAPH_ERRORS = 300              # most unitigs not in the genome sent to the graph view
 
 SAMPLE_ID = re.compile(r"^[A-Z]{3}\d{5,9}$")
 STAGE_NAMES = {
@@ -522,7 +523,9 @@ def read_genome(path):
 
 def load_graph(path, genome_path, k):
     """The compacted graph written by -graph, with each unitig placed on the
-    reference genome (for colouring by position). Longest GRAPH_LIMIT kept."""
+    reference genome (for drawing it under its genome position). Sends up to
+    GRAPH_BARS unitigs found in the genome and GRAPH_ERRORS that are not,
+    longest first; the totals count all of them."""
     if not path.exists():
         return None
     unitigs = []
@@ -531,9 +534,7 @@ def load_graph(path, genome_path, k):
             parts = line.rstrip("\n").split("\t")
             if len(parts) == 5:
                 unitigs.append((int(parts[1]), parts[2], parts[3], parts[4]))
-    total = len(unitigs)
     unitigs.sort(key=lambda u: -u[0])
-    shown = unitigs[:GRAPH_LIMIT]
 
     genome = read_genome(genome_path)
     index = {}
@@ -549,23 +550,27 @@ def load_graph(path, genome_path, k):
                 return p - j
         return None
 
-    pieces = []
-    for length, a, b, seq in shown:
+    found, errors = [], []
+    for length, a, b, seq in unitigs:
         pos, flip = place(seq), False
         if pos is None:
             pos, flip = place(seq.translate(COMPLEMENT)[::-1]), True
-        start = None if pos is None else max(0, pos)
-        pieces.append({
-            "len": length, "a": a, "b": b, "flip": flip and pos is not None,
-            "start": start,
-            "end": None if start is None else min(len(genome), start + length),
-            "seq": seq[:60],
-        })
+        piece = {"len": length, "a": a, "b": b, "seq": seq[:60],
+                 "flip": flip and pos is not None, "start": None, "end": None}
+        if pos is not None:
+            piece["start"] = max(0, pos)
+            piece["end"] = min(len(genome), piece["start"] + length)
+            found.append(piece)
+        else:
+            errors.append(piece)
+    pieces = found[:GRAPH_BARS] + errors[:GRAPH_ERRORS]
     return {
-        "total": total,
+        "total": len(unitigs),
+        "foundTotal": len(found),
+        "errorTotal": len(errors),
         "shown": len(pieces),
+        "inGenome": min(len(found), GRAPH_BARS),
         "long": sum(1 for u in unitigs if u[0] >= 1000),
-        "inGenome": sum(1 for p in pieces if p["start"] is not None),
         "genomeLen": len(genome),
         "pieces": pieces,
     }
