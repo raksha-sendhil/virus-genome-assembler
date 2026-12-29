@@ -35,6 +35,8 @@ static unsigned SEED      = 0;     /* 0 = pick from the clock (new run)      */
 static int      STRANDS   = 2;     /* 2 = fragments come from both DNA
                                       strands; 1 = one strand only (needed
                                       for tiny k, like the toy example)     */
+static const char *GRAPH_PATH = NULL; /* -graph FILE: also write the
+                                      compacted graph (for the dashboard)   */
 
 #define HIST_MAX 100000            /* counts above this share one bucket     */
 
@@ -495,6 +497,72 @@ static Graph build_graph(const uint64_t *solid, int n_solid)
     return g;
 }
 
+/* ===================== STAGE 5b: COMPACTED GRAPH (OPTIONAL) ===================== */
+/*
+ * For drawing the graph (-graph FILE). The full graph has tens of thousands
+ * of nodes, but most of them sit on straight stretches: one edge in, one edge
+ * out. Each maximal straight stretch (a "unitig") is written as one line:
+ *
+ *   id <TAB> length <TAB> start junction <TAB> end junction <TAB> letters
+ *
+ * Junctions are written as canonical (k-1)-letter codes, so a node and its
+ * mirror on the other strand are the same point, and each unitig is written
+ * once (its mirror is skipped). Must run before the walk, which changes
+ * first_edge.
+ */
+static uint64_t canon_node(uint64_t code)
+{
+    if (STRANDS == 1) return code;
+    uint64_t rc = revcomp_code(code, K - 1);
+    return rc < code ? rc : code;
+}
+
+static int is_straight(const Graph *g, int v)
+{
+    return g->in_deg[v] == 1 && g->out_deg[v] == 1;
+}
+
+static void write_unitigs(const Graph *g, const char *path)
+{
+    FILE *f = fopen(path, "w");
+    if (!f) { perror(path); return; }
+    unsigned char *seen = xcalloc(g->n_edges + 1, 1);
+    char *letters = xmalloc(g->n_edges + K + 1);
+    uint64_t suffix_mask = (1ULL << (2 * (K - 1))) - 1;
+    int id = 0;
+
+    /* pass 0: stretches that start at a junction; pass 1: closed loops */
+    for (int pass = 0; pass < 2; pass++) {
+        for (int e0 = 0; e0 < g->n_edges; e0++) {
+            if (seen[e0]) continue;
+            if (pass == 0 && is_straight(g, g->edge_from[e0])) continue;
+
+            int e = e0, len = K;
+            decode(g->edge_kmer[e], K, letters);
+            seen[e] = 1;
+            if (STRANDS == 2) seen[e ^ 1] = 1;
+            for (;;) {                              /* follow the straight stretch */
+                int w = g->edge_to[e];
+                if (!is_straight(g, w)) break;
+                int next = g->first_edge[w];
+                if (seen[next]) break;              /* loop closed */
+                e = next;
+                seen[e] = 1;
+                if (STRANDS == 2) seen[e ^ 1] = 1;
+                letters[len++] = BASES[g->edge_kmer[e] & 3];
+            }
+            letters[len] = '\0';
+            fprintf(f, "%d\t%d\t%llu\t%llu\t%s\n", id++, len,
+                    (unsigned long long)canon_node(g->edge_kmer[e0] >> 2),
+                    (unsigned long long)canon_node(g->edge_kmer[e] & suffix_mask),
+                    letters);
+        }
+    }
+    free(seen);
+    free(letters);
+    fclose(f);
+}
+
 /* ===================== STAGE 6: WALK THE GRAPH ===================== */
 /*
  * Hierholzer's algorithm: walks the graph using every edge exactly once
@@ -784,7 +852,8 @@ static void usage(const char *prog)
         "  -min N      minimum chunk count to keep   (default: chosen automatically)\n"
         "  -seed N     repeat a run exactly          (default: new every run)\n"
         "  -reads FILE assemble fragments from FILE (FASTQ, FASTA or one per line)\n"
-        "  -strands N  2 = fragments from both DNA strands, 1 = one strand (default 2)\n", prog);
+        "  -strands N  2 = fragments from both DNA strands, 1 = one strand (default 2)\n"
+        "  -graph FILE also write the compacted graph to FILE (used by the dashboard)\n", prog);
     exit(1);
 }
 
@@ -803,11 +872,14 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-seed"))  SEED      = (unsigned)strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "-reads")) reads_path = argv[++i];
         else if (!strcmp(argv[i], "-strands")) STRANDS = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-graph"))   GRAPH_PATH = argv[++i];
         else usage(argv[0]);
     }
     if (K < 2 || K > 31) { fprintf(stderr, "k must be between 2 and 31\n"); return 1; }
     if (STRANDS != 1 && STRANDS != 2) { fprintf(stderr, "-strands must be 1 or 2\n"); return 1; }
     if (SEED == 0) SEED = (unsigned)time(NULL);
+    setvbuf(stdout, NULL, _IOLBF, 0);   /* print each line at once, even into a pipe,
+                                           so the dashboard can show live progress */
     srand(SEED);
 
     clock_t t_all = clock(), t;
@@ -910,6 +982,7 @@ int main(int argc, char **argv)
     printf("  Start-like nodes (out > in) : %d\n", starts);
     printf("  End-like nodes   (in > out) : %d\n", ends);
     printf("  Branching nodes  (out > 1)  : %d\n", branches);
+    if (GRAPH_PATH) write_unitigs(&g, GRAPH_PATH);
     printf("  Time          : %.3f s\n", seconds_since(t));
 
     /* ---- Stage 6 ---- */

@@ -33,10 +33,10 @@
           <span class="brand-title">Virus Genome Assembler</span>
         </div>
 
-        <span class="sample-pill mono" id="header-sample-pill">ERR4204296</span>
+        <span class="sample-pill mono" id="header-sample-pill">—</span>
         <span class="status-text" id="header-status-text">
           <span class="status-dot"></span>
-          <span id="header-status-label">Assembly complete · 2.55 s</span>
+          <span id="header-status-label">Ready</span>
         </span>
       </div>
 
@@ -78,15 +78,15 @@
             <label class="section-label" for="sample-select">Active sample</label>
             <div class="sample-card-select">
               <select id="sample-select" class="select-input mono"></select>
-              <div class="sample-meta" id="sidebar-sample-meta">United Kingdom 2020-03-29</div>
+              <div class="sample-meta" id="sidebar-sample-meta">—</div>
               <div class="sample-quick-stats">
                 <div>
                   <span class="mini-label">READS</span>
-                  <span class="mini-val mono" id="sidebar-reads">147,184</span>
+                  <span class="mini-val mono" id="sidebar-reads">—</span>
                 </div>
                 <div>
                   <span class="mini-label">COVERAGE</span>
-                  <span class="mini-val mono" id="sidebar-coverage">730x</span>
+                  <span class="mini-val mono" id="sidebar-coverage">—</span>
                 </div>
               </div>
             </div>
@@ -115,7 +115,7 @@
               </div>
               <div class="min-count-box">
                 <button type="button" class="auto-badge active" id="param-min-auto">Auto</button>
-                <input type="number" id="param-min-val" class="mini-number mono" value="57" min="1" max="500" />
+                <input type="number" id="param-min-val" class="mini-number mono" value="" placeholder="auto" min="1" max="100000" />
               </div>
             </div>
 
@@ -174,23 +174,23 @@
           <div class="kpi-grid">
             <div class="card kpi-card">
               <div class="kpi-label">GENOME RECOVERED</div>
-              <div class="kpi-value" id="kpi-recovered">99.97<span class="kpi-unit">%</span></div>
-              <div class="kpi-sub mono" id="kpi-recovered-sub">29,846 of 29,856 bp</div>
+              <div class="kpi-value" id="kpi-recovered">—</div>
+              <div class="kpi-sub mono" id="kpi-recovered-sub">share of the real genome rebuilt</div>
             </div>
             <div class="card kpi-card">
               <div class="kpi-label">LETTER IDENTITY</div>
-              <div class="kpi-value" id="kpi-identity">99.87<span class="kpi-unit">%</span></div>
-              <div class="kpi-sub mono" id="kpi-identity-sub">40 diffs in 30,164 bp</div>
+              <div class="kpi-value" id="kpi-identity">—</div>
+              <div class="kpi-sub mono" id="kpi-identity-sub">share of letters that are correct</div>
             </div>
             <div class="card kpi-card">
               <div class="kpi-label">CONTIGS</div>
-              <div class="kpi-value" id="kpi-contigs">17 <span class="kpi-unit-text">pieces</span></div>
-              <div class="kpi-sub mono" id="kpi-contigs-sub">Longest 9,417 · N50 7,540</div>
+              <div class="kpi-value" id="kpi-contigs">—</div>
+              <div class="kpi-sub mono" id="kpi-contigs-sub">rebuilt pieces (fewer is better)</div>
             </div>
             <div class="card kpi-card">
               <div class="kpi-label">RUNTIME</div>
-              <div class="kpi-value" id="kpi-runtime">2.55 <span class="kpi-unit-text">s</span></div>
-              <div class="kpi-sub mono" id="kpi-runtime-sub">730x coverage</div>
+              <div class="kpi-value" id="kpi-runtime">—</div>
+              <div class="kpi-sub mono" id="kpi-runtime-sub">all 7 stages</div>
             </div>
           </div>
 
@@ -203,20 +203,56 @@
           <div class="card graph-card">
             <div class="graph-header">
               <div class="graph-title-group">
-                <span class="stage-num mono" id="graph-stage-num">05</span>
-                <h2 class="graph-title" id="graph-stage-title">Build de Bruijn graph</h2>
-                <span class="graph-time mono" id="graph-stage-time">0.014 s</span>
+                <span class="stage-num mono" id="graph-stage-num">—</span>
+                <h2 class="graph-title" id="graph-stage-title">Ready to assemble</h2>
+                <span class="graph-time mono" id="graph-stage-time"></span>
               </div>
-              <div class="graph-metrics mono">
-                <span>NODES <strong id="g-nodes">59,730</strong></span>
-                <span>EDGES <strong id="g-edges">59,726</strong></span>
-                <span>START-LIKE <strong id="g-start">30</strong></span>
-                <span>END-LIKE <strong id="g-end">30</strong></span>
-                <span>BRANCHING <strong id="g-branch">13</strong></span>
+              <div class="segmented-control view-toggle" id="view-toggle">
+                <button class="seg-btn active" data-view="real">Real graph</button>
+                <button class="seg-btn" data-view="toy">How it works (toy)</button>
               </div>
             </div>
 
-            <div class="graph-body">
+            <div class="graph-metrics mono">
+              <span>NODES <strong id="g-nodes">—</strong></span>
+              <span>EDGES <strong id="g-edges">—</strong></span>
+              <span>START-LIKE <strong id="g-start">—</strong></span>
+              <span>END-LIKE <strong id="g-end">—</strong></span>
+              <span>BRANCHING <strong id="g-branch">—</strong></span>
+            </div>
+
+            <!-- Real view: idle message, then the live run, then the real graph -->
+            <div class="real-view" id="real-view">
+              <div class="idle-panel" id="idle-panel">
+                <div class="idle-title">No assembly yet</div>
+                <p>Pick a sample and press <strong>Run assembly</strong>. Each of the 7 stages lights up as the C program reaches it, with its real output, and the de Bruijn graph it built is drawn here.</p>
+              </div>
+
+              <div class="live-panel hidden" id="live-panel">
+                <p class="live-explain" id="live-explain"></p>
+                <pre class="live-log mono" id="live-log"></pre>
+                <button class="btn-ghost hidden" id="back-to-graph-btn">← Back to the graph</button>
+              </div>
+
+              <div class="graph-panel hidden" id="graph-panel">
+                <div class="graph-panel-top">
+                  <span class="toy-badge mono" id="real-graph-badge">REAL GRAPH</span>
+                  <span class="toy-counts mono" id="real-graph-counts"></span>
+                </div>
+                <div class="real-svg-wrap">
+                  <svg id="real-graph-svg" width="100%" height="100%" aria-label="Compacted de Bruijn graph of this run"></svg>
+                  <div class="graph-tooltip hidden" id="graph-tooltip"></div>
+                </div>
+                <div class="real-legend">
+                  <span class="legend-item"><span class="legend-gradient"></span>position in the genome: start → end</span>
+                  <span class="legend-item"><span class="legend-line grey"></span>not in the genome (sequencing errors)</span>
+                  <span class="legend-item"><span class="legend-dot"></span>fork or dead end</span>
+                </div>
+                <p class="real-graph-note" id="real-graph-note"></p>
+              </div>
+            </div>
+
+            <div class="graph-body hidden" id="toy-view">
               <!-- Left: Interactive de Bruijn Graph Canvas + Sequence Strip -->
               <div class="graph-canvas-wrap">
                 <div class="graph-subbar">
@@ -313,14 +349,14 @@
           <div class="card section-card">
             <div class="card-title-row">
               <h3>Raw Input Inspector</h3>
-              <span class="mono muted" id="raw-sample-label">ERR4204296.fastq</span>
+              <span class="mono muted" id="raw-sample-label">—</span>
             </div>
             <p class="helper-text">Each FASTQ fragment is 4 lines: read name, DNA letters, <code>+</code>, and quality scores. The assembler only reads line 2.</p>
             <pre class="code-box mono" id="raw-fastq-preview"></pre>
 
             <div class="card-title-row mt-24">
               <h3>Reference Genome (FASTA)</h3>
-              <span class="mono muted" id="raw-fasta-label">ERR4204296.consensus.fasta</span>
+              <span class="mono muted" id="raw-fasta-label">—</span>
             </div>
             <pre class="code-box mono" id="raw-fasta-preview"></pre>
           </div>
@@ -342,16 +378,16 @@
           <div class="card section-card">
             <div class="card-title-row">
               <h3>k-mer Frequency Histogram</h3>
-              <span class="badge-maroon mono" id="hist-threshold-badge">Threshold: min = 57</span>
+              <span class="badge-maroon mono" id="hist-threshold-badge">Threshold: —</span>
             </div>
-            <p class="helper-text" id="hist-summary-text">1,490,594 distinct 31-mers · 29,863 kept · 1,460,731 removed as typos</p>
+            <p class="helper-text" id="hist-summary-text">Run an assembly to see how often each k-mer was seen.</p>
             <div class="histogram-wrap" id="histogram-chart"></div>
           </div>
 
           <div class="card section-card">
             <div class="card-title-row">
               <h3>Reference Genome Coverage Track</h3>
-              <span class="badge-soft mono" id="align-fraction-badge">99.97% recovered</span>
+              <span class="badge-soft mono" id="align-fraction-badge">—</span>
             </div>
             <p class="helper-text">Horizontal map of the reference genome showing aligned contigs, missing stretches, and single-letter differences (SNPs).</p>
 
@@ -389,7 +425,7 @@
           <div class="card section-card">
             <div class="card-title-row">
               <h3>Assembled Contigs</h3>
-              <span class="badge-soft mono" id="contigs-count-badge">17 contigs · N50 7,540</span>
+              <span class="badge-soft mono" id="contigs-count-badge">—</span>
             </div>
             <div class="contig-list" id="contig-list"></div>
           </div>
@@ -397,7 +433,7 @@
           <div class="card section-card">
             <div class="card-title-row">
               <h3>7-Stage Terminal Output</h3>
-              <span class="mono muted" id="console-runtime-label">Total time: 2.547 s</span>
+              <span class="mono muted" id="console-runtime-label">—</span>
             </div>
             <div class="command-line mono" id="console-command"></div>
             <pre class="code-box console-box mono" id="console-output"></pre>

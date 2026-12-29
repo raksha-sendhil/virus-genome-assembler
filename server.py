@@ -17,7 +17,10 @@ API (all JSON):
   GET  /api/sample/<key>         result for a sample with default settings
                                  (real samples: the saved run in results/;
                                   simulated: a fresh run with seed 42)
+  GET  /api/preview/<key>        a sample's input files (no results)
   POST /api/run                  run the assembler with the given settings
+  POST /api/run-stream           the same, streaming each output line live
+                                 (one JSON object per line), then the result
   POST /api/download            download a real sample's fragments from ENA
   POST /api/upload?name=<file>   upload your own fragments (FASTQ/FASTA, .gz ok)
   POST /api/upload?name=<file>&key=<upload key>
@@ -52,6 +55,7 @@ ASSEMBLER = ROOT / ("assembler.exe" if os.name == "nt" else "assembler")
 KEEP_RUNS = 30                  # older run folders are deleted
 PREVIEW_CONTIGS = 100           # contigs sent to the page (all are in the download)
 PREVIEW_LETTERS = 240           # letters of each contig shown on the page
+GRAPH_LIMIT = 300               # longest unitigs drawn in the graph view
 
 SAMPLE_ID = re.compile(r"^[A-Z]{3}\d{5,9}$")
 STAGE_NAMES = {
@@ -414,8 +418,8 @@ def clamp(v, lo, hi, cast):
     return max(lo, min(hi, cast(v)))
 
 
-def run_assembler(sample, params):
-    """Run ./assembler for one sample with the given settings; return the result."""
+def prepare_run(sample, params):
+    """Work out the command line for one run and create its folder."""
     d = sample["defaults"]
     k = clamp(params.get("k", d["k"]), 2, 31, int)
     min_count = clamp(params.get("min", d["min"]) or 0, 0, 100000, int)
@@ -445,27 +449,152 @@ def run_assembler(sample, params):
     run_id = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
     work = RUNS / run_id
     work.mkdir(parents=True)
-    started = time.time()
-    proc = subprocess.run(args, cwd=work, capture_output=True, text=True, timeout=900)
-    if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout or "assembler failed").strip())
-
-    result = parse_output(proc.stdout)
-    result["contigs"] = read_contigs(work / "contigs.fasta")
-    result["downloadUrl"] = f"/api/contigs/{run_id}"
-    result["source"] = "live"
-    result["wallTime"] = round(time.time() - started, 2)
-    result["command"] = "./assembler " + " ".join(
+    shown = "./assembler " + " ".join(
         a.replace(str(ROOT) + "/", "").replace(str(ROOT) + "\\", "") for a in args[1:])
+    args += ["-graph", "graph.tsv"]          # compacted graph for the graph view
+    return {"args": args, "work": work, "run_id": run_id, "reads": reads_path,
+            "k": k, "command": shown, "started": time.time()}
+
+
+def finish_run(job, sample, output):
+    """Turn a finished run's output and files into the dashboard's result."""
+    result = parse_output(output)
+    work = job["work"]
+    result["contigs"] = read_contigs(work / "contigs.fasta")
+    result["downloadUrl"] = f"/api/contigs/{job['run_id']}"
+    result["source"] = "live"
+    result["wallTime"] = round(time.time() - job["started"], 2)
+    result["command"] = job["command"]
+    result["realGraph"] = load_graph(work / "graph.tsv", ROOT / sample["genome"], job["k"])
     frag_file = work / "fragments.txt"
-    if reads_path:
-        result["rawFastq"] = head_lines(reads_path, 12)
-        result["rawFastqName"] = Path(reads_path).name
+    if job["reads"]:
+        result["rawFastq"] = head_lines(job["reads"], 12)
+        result["rawFastqName"] = Path(job["reads"]).name
     elif frag_file.exists():
         result["rawFastq"] = head_lines(frag_file, 12)
         result["rawFastqName"] = "fragments.txt (simulated, one per line)"
     cleanup_runs()
     return result
+
+
+def run_assembler(sample, params):
+    """Run ./assembler for one sample with the given settings; return the result."""
+    job = prepare_run(sample, params)
+    proc = subprocess.run(job["args"], cwd=job["work"], capture_output=True, text=True,
+                          timeout=900)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "assembler failed").strip())
+    return finish_run(job, sample, proc.stdout)
+
+
+def stream_assembler(sample, params, emit):
+    """Like run_assembler, but calls emit() with every output line as it is printed."""
+    job = prepare_run(sample, params)
+    emit({"type": "start", "command": job["command"]})
+    proc = subprocess.Popen(job["args"], cwd=job["work"], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+    lines = []
+    for line in proc.stdout:
+        lines.append(line)
+        emit({"type": "line", "text": line.rstrip("\n")})
+    if proc.wait() != 0:
+        raise RuntimeError("".join(lines[-5:]).strip() or "assembler failed")
+    return finish_run(job, sample, "".join(lines))
+
+
+# ===================== GRAPH VIEW =====================
+
+COMPLEMENT = str.maketrans("ACGTN", "TGCAN")
+
+
+def read_genome(path):
+    """Letters of the first FASTA record, upper case."""
+    letters = []
+    with open(path, "r", errors="replace") as f:
+        for line in f:
+            if line.startswith(">"):
+                if letters:
+                    break
+                continue
+            letters.append(line.strip().upper())
+    return "".join(letters)
+
+
+def load_graph(path, genome_path, k):
+    """The compacted graph written by -graph, with each unitig placed on the
+    reference genome (for colouring by position). Longest GRAPH_LIMIT kept."""
+    if not path.exists():
+        return None
+    unitigs = []
+    with open(path, "r") as f:
+        for line in f:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) == 5:
+                unitigs.append((int(parts[1]), parts[2], parts[3], parts[4]))
+    total = len(unitigs)
+    unitigs.sort(key=lambda u: -u[0])
+    shown = unitigs[:GRAPH_LIMIT]
+
+    genome = read_genome(genome_path)
+    index = {}
+    for i in range(len(genome) - k + 1):
+        word = genome[i:i + k]
+        if "N" not in word:
+            index.setdefault(word, i)
+
+    def place(seq):
+        for j in range(len(seq) - k + 1):
+            p = index.get(seq[j:j + k])
+            if p is not None:
+                return p - j
+        return None
+
+    pieces = []
+    for length, a, b, seq in shown:
+        pos, flip = place(seq), False
+        if pos is None:
+            pos, flip = place(seq.translate(COMPLEMENT)[::-1]), True
+        start = None if pos is None else max(0, pos)
+        pieces.append({
+            "len": length, "a": a, "b": b, "flip": flip and pos is not None,
+            "start": start,
+            "end": None if start is None else min(len(genome), start + length),
+            "seq": seq[:60],
+        })
+    return {
+        "total": total,
+        "shown": len(pieces),
+        "long": sum(1 for u in unitigs if u[0] >= 1000),
+        "inGenome": sum(1 for p in pieces if p["start"] is not None),
+        "genomeLen": len(genome),
+        "pieces": pieces,
+    }
+
+
+def preview_info(sample):
+    """A sample's input files for the Samples page, without any results."""
+    info = {"key": sample["key"], "id": sample["id"], "meta": sample["meta"],
+            "fastqReady": sample["fastqReady"]}
+    ref = ROOT / sample["genome"]
+    info["rawFasta"] = head_lines(ref, 6)
+    info["rawFastaName"] = ref.name
+    if sample["mode"] == "real" and sample["category"] != "upload":
+        fq = fastq_path(sample["key"])
+        if fq:
+            info["rawFastq"], info["rawFastqName"] = head_lines(fq, 12), fq.name
+        else:
+            info["rawFastq"] = ("# The fragments of this sample are downloaded from ENA\n"
+                                "# (60-100 MB) the first time you press Run assembly.")
+            info["rawFastqName"] = f"{sample['key']}.fastq (not downloaded yet)"
+    elif sample.get("reads"):
+        reads = Path(sample["reads"])
+        reads = reads if reads.is_absolute() else ROOT / reads
+        info["rawFastq"], info["rawFastqName"] = head_lines(reads, 12), reads.name
+    else:
+        info["rawFastq"] = ("# Simulated sample: the fake sequencing machine cuts this genome\n"
+                            "# into random fragments (with typos) when you press Run assembly.")
+        info["rawFastqName"] = "fragments (made at run time)"
+    return info
 
 
 def default_result(sample):
@@ -545,6 +674,12 @@ class Handler(SimpleHTTPRequestHandler):
                 if not sample:
                     return self.send_json({"error": f"Unknown sample {key}"}, 404)
                 return self.send_json(attach_sample_info(sample, default_result(sample)))
+            if url.path.startswith("/api/preview/"):
+                key = url.path.rsplit("/", 1)[1]
+                sample = catalog().get(key)
+                if not sample:
+                    return self.send_json({"error": f"Unknown sample {key}"}, 404)
+                return self.send_json(preview_info(sample))
             if url.path.startswith("/api/contigs/"):
                 return self.send_contigs(url.path.rsplit("/", 1)[1])
         except Exception as e:  # report errors to the page instead of hanging
@@ -580,6 +715,13 @@ class Handler(SimpleHTTPRequestHandler):
                     return self.send_json({"error": "Unknown sample"}, 404)
                 result = run_assembler(sample, params)
                 return self.send_json(attach_sample_info(sample, result))
+            if url.path == "/api/run-stream":
+                length = int(self.headers.get("Content-Length", 0))
+                params = json.loads(self.rfile.read(length) or b"{}")
+                sample = catalog().get(params.get("key", ""))
+                if not sample:
+                    return self.send_json({"error": "Unknown sample"}, 404)
+                return self.stream_run(sample, params)
             if url.path == "/api/download":
                 length = int(self.headers.get("Content-Length", 0))
                 params = json.loads(self.rfile.read(length) or b"{}")
@@ -593,6 +735,29 @@ class Handler(SimpleHTTPRequestHandler):
         except Exception as e:
             return self.send_json({"error": str(e)}, 500)
         return self.send_json({"error": "Not found"}, 404)
+
+    def stream_run(self, sample, params):
+        """Newline-delimited JSON: start, one 'line' per output line, then
+        'result' (or 'error'). The connection closes when the run is done."""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+        def emit(obj):
+            self.wfile.write((json.dumps(obj) + "\n").encode())
+            self.wfile.flush()
+
+        try:
+            result = stream_assembler(sample, params, emit)
+            emit({"type": "result", "result": attach_sample_info(sample, result)})
+        except (BrokenPipeError, ConnectionResetError):
+            pass                                   # the page was closed mid-run
+        except Exception as e:
+            try:
+                emit({"type": "error", "message": str(e)})
+            except OSError:
+                pass
 
     def handle_upload(self, url):
         q = parse_qs(url.query)

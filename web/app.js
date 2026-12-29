@@ -1,29 +1,59 @@
 (() => {
   const { toyWalk } = window.ASSEMBLER_DATA;
 
-  // catalog: what each sample is (from GET /api/samples)
-  // results: the assembler output for each sample (from /api/sample or /api/run)
+  // catalog:  what each sample is (GET /api/samples)
+  // results:  assembler output of runs made in this session (POST /api/run-stream)
+  // previews: a sample's input files, for the Samples page (GET /api/preview)
   const catalog = {};
   const results = {};
+  const previews = {};
+
+  const STAGES = [
+    { num: '01', name: 'Load genome' },
+    { num: '02', name: 'Load fragments' },
+    { num: '03', name: 'Cut k-mers & count' },
+    { num: '04', name: 'Filter typos' },
+    { num: '05', name: 'Build de Bruijn graph' },
+    { num: '06', name: 'Walk graph' },
+    { num: '07', name: 'Compare with reference' }
+  ];
+
+  // What each stage does, in plain words (shown while it runs)
+  const EXPLAIN = {
+    1: 'Reading the official genome (FASTA). It is only used at the very end, to grade the result; stages 2–6 never see it.',
+    2: 'Reading the sequencing machine\'s fragments (FASTQ). Where each fragment came from is unknown, some letters are misread, and about half are read from the other DNA strand.',
+    '2sim': 'The simulated sequencing machine cuts the genome into random fragments, misreads some letters and flips about half to the other DNA strand.',
+    3: 'Sliding a window of k letters along every fragment and counting each k-mer in a hash table. Each k-mer is stored as one 64-bit number (2 bits per letter), and a k-mer and its mirror on the other strand count as one.',
+    4: 'K-mers seen only a few times are almost always typos. The threshold is chosen automatically at the dip in the count histogram, and everything seen fewer times is thrown away.',
+    5: 'Each kept k-mer becomes an arrow from its first k−1 letters to its last k−1 letters. Overlapping k-mers share nodes, so the arrows join up in genome order: this is the de Bruijn graph.',
+    6: 'Hierholzer\'s algorithm walks the graph with a stack, using every arrow exactly once. Wherever the walk breaks (a gap or a fork), the letters so far become one contig.',
+    7: 'Only now is the official genome used: each contig is placed on it with a k-mer index and compared letter by letter (edit distance) to compute the scores.'
+  };
+
+  const MIN_STAGE_MS = 850;   // each stage stays on screen at least this long
 
   const state = {
     mode: 'real',
     sampleKey: null,
-    activeStageIdx: 4, // 05 Build de Bruijn graph
-    walkStep: 4,       // 0..6 (toy walk)
+    view: 'real',            // 'real' (live run + real graph) or 'toy'
+    walkStep: 4,             // toy walk position, 0..6
     strands: 2,
     autoMin: true,
     k: 31,
-    offline: false,    // true when server.py is not running (static demo data)
+    offline: false,
     running: false,
-    phase: '',         // 'download' or 'run' while Run assembly is busy
-    loadToken: 0
+    phase: '',               // 'download' or 'run' while busy
+    stageStatus: Array(7).fill('pending'),
+    stageTimes: Array(7).fill(''),
+    selectedStage: null
   };
 
   const $ = (id) => document.getElementById(id);
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   }[c]));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fnum = (n) => Number(n).toLocaleString('en-US');
 
   function getSample() {
     const key = state.sampleKey;
@@ -78,6 +108,28 @@
 
   $('goto-samples-btn').addEventListener('click', () => switchPage('samples'));
 
+  // ---- Real graph / toy toggle ----
+  function setView(view) {
+    state.view = view;
+    document.querySelectorAll('#view-toggle .seg-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.view === view);
+    });
+    $('real-view').classList.toggle('hidden', view !== 'real');
+    document.querySelector('.graph-card > .graph-metrics').classList.toggle('hidden', view !== 'real');
+    $('toy-view').classList.toggle('hidden', view !== 'toy');
+    updateGraphHeader();
+  }
+
+  document.querySelectorAll('#view-toggle .seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => setView(btn.dataset.view));
+  });
+
+  function showPanel(name) {
+    $('idle-panel').classList.toggle('hidden', name !== 'idle');
+    $('live-panel').classList.toggle('hidden', name !== 'live');
+    $('graph-panel').classList.toggle('hidden', name !== 'graph');
+  }
+
   // ---- Mode toggle (Real / Simulated) ----
   document.querySelectorAll('#mode-toggle .seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -121,7 +173,7 @@
     $('param-k-val').textContent = state.k;
     $('param-strands-btn').textContent = state.strands === 2 ? 'Both (2)' : 'Single (1)';
     $('param-min-auto').classList.toggle('active', state.autoMin);
-    if (d.min) $('param-min-val').value = d.min;
+    $('param-min-val').value = d.min ? d.min : '';
     if (d.len) $('param-len-val').value = d.len;
     if (d.err !== undefined) $('param-err-val').value = d.err;
     if (d.cov) $('param-cov-val').value = d.cov;
@@ -137,6 +189,7 @@
     }
     state.sampleKey = key;
     state.mode = s.mode;
+    state.selectedStage = null;
 
     document.querySelectorAll('#mode-toggle .seg-btn').forEach((b) => {
       b.classList.toggle('active', b.dataset.mode === state.mode);
@@ -145,27 +198,26 @@
     showSimParams();
     applyDefaults(s);
     $('header-sample-pill').textContent = s.id;
+    $('sidebar-sample-meta').textContent = s.meta;
 
     if (results[key]) {
-      renderAll();
-      return;
+      renderAll();               // a run of this sample made earlier in this session
+    } else {
+      renderEmpty();
+      setStatus('Ready · press Run assembly');
     }
+    loadPreview(key);
+  }
 
-    // First time this sample is opened: ask the server for its default result
-    const token = ++state.loadToken;
-    setStatus(`Loading ${s.id}…`, 'running');
-    renderSamplesPage();
-    try {
-      const r = await api(`/api/sample/${encodeURIComponent(key)}`);
-      results[key] = r;
-      if (token !== state.loadToken) return; // user picked another sample meanwhile
-      hideNotice();
-      renderAll();
-    } catch (err) {
-      if (token !== state.loadToken) return;
-      setStatus('Could not load sample', 'error');
-      showNotice(`Could not load ${s.id}: ${err.message}`, 'error');
+  async function loadPreview(key) {
+    if (!previews[key]) {
+      try {
+        previews[key] = await api(`/api/preview/${encodeURIComponent(key)}`);
+      } catch {
+        return;
+      }
     }
+    if (state.sampleKey === key) renderSamplesPage();
   }
 
   // ---- Parameter controls ----
@@ -180,8 +232,7 @@
   $('param-min-auto').addEventListener('click', (e) => {
     state.autoMin = !state.autoMin;
     e.currentTarget.classList.toggle('active', state.autoMin);
-    const s = getSample();
-    if (state.autoMin && s) $('param-min-val').value = s.minCount;
+    if (state.autoMin) $('param-min-val').value = '';
   });
 
   $('param-min-val').addEventListener('input', () => {
@@ -210,11 +261,15 @@
     return params;
   }
 
-  // ---- Run assembly (real run through server.py) ----
-  // Two honest phases: (1) download the fragments if this real sample has
-  // never been used, (2) run the assembler. The stage times are only shown
-  // once the assembler has finished and reported them.
-  $('run-assembly-btn').addEventListener('click', async () => {
+  // ===================== RUN ASSEMBLY (live) =====================
+  // The server streams the assembler's output line by line as the C program
+  // prints it. Each stage lights up when its header arrives, its real output
+  // scrolls in the log, and the numbers fill in as they are printed. Stages
+  // are kept on screen for at least MIN_STAGE_MS so they can be followed; the
+  // times shown are the real times the C program measured.
+  $('run-assembly-btn').addEventListener('click', () => runAssembly());
+
+  async function runAssembly() {
     if (state.running || !state.sampleKey) return;
     if (state.offline) {
       showNotice('The backend is not running, so assemblies cannot run. Start it with: python3 server.py (in WSL), then open http://localhost:8000', 'error');
@@ -224,23 +279,25 @@
     const btn = $('run-assembly-btn');
     state.running = true;
     state.phase = 'run';
+    state.selectedStage = null;
     btn.disabled = true;
-    if (getSample()) {
-      renderPipelineBar();
-      updateGraphStageHeader();
-    }
+    hideNotice();
+    delete results[s.key];
+    renderEmpty();
+    setView('real');
+    showPanel('live');
+    $('live-log').innerHTML = '';
+    $('back-to-graph-btn').classList.add('hidden');
 
     let failedWhile = 'Assembly';
     try {
       if (s.mode === 'real' && s.category !== 'upload' && !s.fastqReady) {
         failedWhile = 'Download';
         state.phase = 'download';
-        if (getSample()) {
-          renderPipelineBar();
-          updateGraphStageHeader();
-        }
+        renderPipelineBar();
+        updateGraphHeader('Downloading the fragments', '');
+        $('live-explain').textContent = `Downloading the real fragments of ${s.id} from the European Nucleotide Archive (60–100 MB). This happens once per sample; the assembly starts as soon as it is done.`;
         setStatus(`Downloading ${s.id} from ENA (first time only)…`, 'running');
-        showNotice(`Downloading the real fragments of ${s.id} from the European Nucleotide Archive (60-100 MB). This happens once per sample; the assembly starts as soon as it is done.`, 'info');
         await api('/api/download', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -248,34 +305,28 @@
         });
         s.fastqReady = true;
         populateSampleDropdown();
-        hideNotice();
       }
 
       failedWhile = 'Assembly';
       state.phase = 'run';
-      if (getSample()) {
-        renderPipelineBar();
-        updateGraphStageHeader();
-      }
-      setStatus('Running the assembler (all 7 stages)…', 'running');
-      const r = await api('/api/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(collectParams())
-      });
-      results[s.key] = r;
-      catalog[s.key].fastqReady = r.fastqReady;
-      state.running = false;          // before rendering, so real times show
-      hideNotice();
+      setStatus('Running the assembler…', 'running');
+      $('live-explain').textContent = 'Starting the assembler…';
+      const result = await streamRun(collectParams());
+
+      results[s.key] = result;
+      catalog[s.key].fastqReady = result.fastqReady;
+      delete previews[s.key];
+      state.running = false;
       if (state.sampleKey === s.key) {
-        if (state.autoMin) $('param-min-val').value = r.minCount;
+        if (state.autoMin) $('param-min-val').value = result.minCount;
         populateSampleDropdown();
-        renderAll();
+        renderAll(true);
       }
     } catch (err) {
       state.running = false;
-      if (getSample()) renderAll();
       setStatus(`${failedWhile} failed`, 'error');
+      state.stageStatus = state.stageStatus.map((st) => (st === 'running' ? 'pending' : st));
+      renderPipelineBar();
       const hint = failedWhile === 'Download'
         ? '\n\nEBI\'s file server sometimes refuses connections for a few minutes. Press Run assembly again to retry, or pick a sample that is already downloaded.'
         : '';
@@ -284,27 +335,289 @@
       state.running = false;
       btn.disabled = false;
     }
+  }
+
+  async function streamRun(params) {
+    const res = await fetch('/api/run-stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params)
+    });
+    if (!res.ok || !res.body) {
+      let msg = `Server returned ${res.status}`;
+      try { msg = (await res.json()).error || msg; } catch { /* not JSON */ }
+      throw new Error(msg);
+    }
+
+    // producer: read the stream and queue one message per line
+    const queue = [];
+    let done = false;
+    let wake = null;
+    const push = (m) => { queue.push(m); if (wake) { wake(); wake = null; } };
+    const next = async () => {
+      while (!queue.length) {
+        if (done) return null;
+        await new Promise((r) => { wake = r; });
+      }
+      return queue.shift();
+    };
+    (async () => {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      try {
+        for (;;) {
+          const { value, done: end } = await reader.read();
+          if (end) break;
+          buf += decoder.decode(value, { stream: true });
+          let i;
+          while ((i = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, i).trim();
+            buf = buf.slice(i + 1);
+            if (line) push(JSON.parse(line));
+          }
+        }
+      } catch (e) {
+        push({ type: 'error', message: `Connection lost: ${e.message}` });
+      }
+      done = true;
+      if (wake) { wake(); wake = null; }
+    })();
+
+    // consumer: show the messages at a pace people can follow
+    const live = { stage: 0, stageStart: 0 };
+    let result = null;
+    let error = null;
+    for (let m = await next(); m; m = await next()) {
+      if (m.type === 'line') await showLine(m.text, live);
+      else if (m.type === 'result') result = m.result;
+      else if (m.type === 'error') error = m.message;
+    }
+    if (error) throw new Error(error);
+    if (!result) throw new Error('The assembler stopped without a result.');
+    await finishStage(live);
+    return result;
+  }
+
+  async function finishStage(live) {
+    if (!live.stage) return;
+    const wait = MIN_STAGE_MS - (performance.now() - live.stageStart);
+    if (wait > 0) await sleep(wait);
+    state.stageStatus[live.stage - 1] = 'done';
+    renderPipelineBar();
+  }
+
+  async function showLine(text, live) {
+    const header = text.match(/^=== Stage (\d): (.*) ===$/);
+    if (header) {
+      await finishStage(live);
+      live.stage = Number(header[1]);
+      live.stageStart = performance.now();
+      state.stageStatus[live.stage - 1] = 'running';
+      renderPipelineBar();
+      const st = STAGES[live.stage - 1];
+      updateGraphHeader(st.name, 'running…', st.num);
+      const sim = live.stage === 2 && header[2].startsWith('Make');
+      $('live-explain').textContent = EXPLAIN[sim ? '2sim' : live.stage];
+      appendLog(text, 'log-stage');
+      return;
+    }
+
+    const time = text.match(/^\s+Time\s+: ([\d.]+) s/);
+    if (time && live.stage) state.stageTimes[live.stage - 1] = `${time[1]} s`;
+    liveNumbers(text);
+    appendLog(text, time ? 'log-time' : '');
+    if (text.trim()) await sleep(22);    // lines scroll in rather than appear at once
+  }
+
+  function appendLog(text, cls) {
+    const log = $('live-log');
+    const span = document.createElement('span');
+    if (cls) span.className = cls;
+    span.textContent = `${text}\n`;
+    log.appendChild(span);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  // Fill in numbers as the C program prints them
+  function liveNumbers(text) {
+    let m;
+    if ((m = text.match(/^\s+Fragments\s+: (\d+)/))) $('sidebar-reads').textContent = fnum(m[1]);
+    if ((m = text.match(/about (\d+)x coverage/))) {
+      $('sidebar-coverage').textContent = `${m[1]}x`;
+      $('kpi-runtime-sub').textContent = `${m[1]}x coverage`;
+    }
+    if ((m = text.match(/Nodes \(\d+-letter pieces\) : (\d+)/))) $('g-nodes').textContent = fnum(m[1]);
+    if ((m = text.match(/Edges \(chunks x 2\)\s+: (\d+)/))) $('g-edges').textContent = fnum(m[1]);
+    if ((m = text.match(/Start-like nodes.*: (\d+)/))) $('g-start').textContent = fnum(m[1]);
+    if ((m = text.match(/End-like nodes.*: (\d+)/))) $('g-end').textContent = fnum(m[1]);
+    if ((m = text.match(/Branching nodes.*: (\d+)/))) $('g-branch').textContent = fnum(m[1]);
+    if ((m = text.match(/^\s+Contigs\s+: (\d+)/))) setKpi('kpi-contigs', fnum(m[1]), ' <span class="kpi-unit-text">pieces</span>');
+    if ((m = text.match(/genome fraction\) : ([\d.]+)%\s+\((\d+) of (\d+)/))) {
+      setKpi('kpi-recovered', m[1], '<span class="kpi-unit">%</span>');
+      $('kpi-recovered-sub').textContent = `${fnum(m[2])} of ${fnum(m[3])} bp`;
+    }
+    if ((m = text.match(/\(identity\)\s+: ([\d.]+)%\s+\((\d+) differences in (\d+)/))) {
+      setKpi('kpi-identity', Number(m[1]).toFixed(2), '<span class="kpi-unit">%</span>');
+      $('kpi-identity-sub').textContent = `${fnum(m[2])} diffs in ${fnum(m[3])} bp`;
+    }
+    if ((m = text.match(/^Total time: ([\d.]+) s/))) setKpi('kpi-runtime', Number(m[1]).toFixed(2), ' <span class="kpi-unit-text">s</span>');
+  }
+
+  function setKpi(id, value, unitHtml) {
+    const el = $(id);
+    el.innerHTML = `${esc(value)}${unitHtml}`;
+    el.classList.remove('pop');
+    void el.offsetWidth;          // restart the animation
+    el.classList.add('pop');
+  }
+
+  // ===================== STAGE BAR & HEADER =====================
+  function renderPipelineBar() {
+    const bar = $('pipeline-bar');
+    bar.innerHTML = '';
+    STAGES.forEach((st, i) => {
+      const status = state.stageStatus[i];
+      let time = '—';
+      if (status === 'running') time = 'running…';
+      else if (status === 'done') time = state.stageTimes[i] || 'done';
+      else if (state.running && state.phase === 'download') time = 'waiting';
+      const cur = catalog[state.sampleKey];
+      const name = i === 1 && cur && cur.mode === 'simulated' && !cur.reads ? 'Make fragments' : st.name;
+      const btn = document.createElement('button');
+      btn.className = `stage-pill ${status}${!state.running && state.selectedStage === i ? ' active' : ''}`;
+      btn.innerHTML = `
+        <span class="stage-pill-num">${st.num}</span>
+        <span class="stage-pill-name">${esc(name)}</span>
+        <span class="stage-pill-time">${esc(time)}</span>
+      `;
+      btn.addEventListener('click', () => showStageDetail(i));
+      bar.appendChild(btn);
+    });
+  }
+
+  function updateGraphHeader(title, time, num) {
+    if (state.view === 'toy') {
+      $('graph-stage-num').textContent = '05';
+      $('graph-stage-title').textContent = 'How a de Bruijn graph is walked';
+      $('graph-stage-time').textContent = 'toy example';
+      return;
+    }
+    if (title === undefined) {
+      const s = getSample();
+      if (state.selectedStage !== null) {
+        const st = STAGES[state.selectedStage];
+        num = st.num; title = st.name; time = state.stageTimes[state.selectedStage];
+      } else if (s) {
+        num = '05'; title = 'The real de Bruijn graph of this run'; time = state.stageTimes[4];
+      } else {
+        num = '—'; title = 'Ready to assemble'; time = '';
+      }
+    }
+    $('graph-stage-num').textContent = num || '—';
+    $('graph-stage-title').textContent = title;
+    $('graph-stage-time').textContent = time || '';
+  }
+
+  // Clicking a stage after a run shows that stage's real output
+  function showStageDetail(i) {
+    if (state.running) return;
+    setView('real');
+    state.selectedStage = i;
+    const s = getSample();
+    $('live-explain').textContent = EXPLAIN[i === 1 && s?.stages?.[1]?.name === 'Make fragments' ? '2sim' : i + 1];
+    const log = $('live-log');
+    log.innerHTML = '';
+    if (s) {
+      const sections = s.consoleLog.split(/\n(?==== Stage )/);
+      const section = sections.find((sec) => sec.startsWith(`=== Stage ${i + 1}:`)) || '';
+      section.split('\n').forEach((line, j) => {
+        if (/^Total time/.test(line)) return;
+        appendLog(line, j === 0 ? 'log-stage' : (/^\s+Time\s+:/.test(line) ? 'log-time' : ''));
+      });
+      log.scrollTop = 0;
+      $('back-to-graph-btn').classList.remove('hidden');
+    } else {
+      appendLog('Run an assembly to see the real output of this stage.', 'log-time');
+      $('back-to-graph-btn').classList.add('hidden');
+    }
+    showPanel('live');
+    renderPipelineBar();
+    updateGraphHeader();
+  }
+
+  $('back-to-graph-btn').addEventListener('click', () => {
+    state.selectedStage = null;
+    showPanel(getSample() ? 'graph' : 'idle');
+    renderPipelineBar();
+    updateGraphHeader();
   });
 
-  // ---- Render KPIs & Header ----
-  function renderHeaderAndKPIs() {
+  // ===================== EMPTY STATE & RESULTS =====================
+  function renderEmpty() {
+    state.stageStatus = Array(7).fill('pending');
+    state.stageTimes = Array(7).fill('');
+    $('kpi-recovered').textContent = '—';
+    $('kpi-recovered-sub').textContent = 'share of the real genome rebuilt';
+    $('kpi-identity').textContent = '—';
+    $('kpi-identity-sub').textContent = 'share of letters that are correct';
+    $('kpi-contigs').textContent = '—';
+    $('kpi-contigs-sub').textContent = 'rebuilt pieces (fewer is better)';
+    $('kpi-runtime').textContent = '—';
+    $('kpi-runtime-sub').textContent = 'all 7 stages';
+    ['sidebar-reads', 'sidebar-coverage', 'g-nodes', 'g-edges', 'g-start', 'g-end', 'g-branch']
+      .forEach((id) => { $(id).textContent = '—'; });
+    renderPipelineBar();
+    if (!state.running) showPanel('idle');
+    updateGraphHeader();
+
+    $('hist-threshold-badge').textContent = 'Threshold: —';
+    $('hist-summary-text').textContent = 'Run an assembly to see how often each k-mer was seen.';
+    $('histogram-chart').innerHTML = '';
+    $('align-fraction-badge').textContent = '—';
+    $('genome-track-box').innerHTML = '<div class="empty-note">Run an assembly to see which parts of the genome were rebuilt.</div>';
+    $('snp-list').innerHTML = '<span class="muted">—</span>';
+    $('gap-list').innerHTML = '<span class="muted">—</span>';
+    $('contigs-count-badge').textContent = '—';
+    $('contig-list').innerHTML = '<div class="empty-note">Run an assembly to see the rebuilt pieces.</div>';
+    $('console-runtime-label').textContent = '—';
+    $('console-command').classList.add('hidden');
+    $('console-output').textContent = '';
+    renderSamplesPage();
+  }
+
+  function renderAll(justRan = false) {
+    const s = getSample();
+    if (!s) return;
+    state.stageStatus = Array(7).fill('done');
+    state.stageTimes = s.stages.map((st) => st.time);
+    renderHeaderAndKPIs(justRan);
+    renderPipelineBar();
+    state.selectedStage = null;
+    showPanel('graph');
+    updateGraphHeader();
+    drawRealGraph(s.realGraph, justRan);
+    renderSamplesPage();
+    renderAlignmentPage();
+    renderContigsPage();
+  }
+
+  function renderHeaderAndKPIs(animate) {
     const s = getSample();
     $('header-sample-pill').textContent = s.id;
-    setStatus(s.source === 'saved'
-      ? `Saved run · ${s.runtime} s (press Run assembly for a live run)`
-      : `Assembly complete · ${s.runtime} s`);
-
+    setStatus(`Assembly complete · ${s.runtime} s`);
     $('sidebar-sample-meta').textContent = s.meta;
     $('sidebar-reads').textContent = s.reads;
     $('sidebar-coverage').textContent = s.coverage;
 
-    $('kpi-recovered').innerHTML = `${esc(s.recovered)}<span class="kpi-unit">%</span>`;
+    const kpi = animate ? setKpi : (id, v, u) => { $(id).innerHTML = `${esc(v)}${u}`; };
+    kpi('kpi-recovered', s.recovered, '<span class="kpi-unit">%</span>');
     $('kpi-recovered-sub').textContent = s.recoveredSub;
-    $('kpi-identity').innerHTML = `${esc(s.identity)}<span class="kpi-unit">%</span>`;
+    kpi('kpi-identity', s.identity, '<span class="kpi-unit">%</span>');
     $('kpi-identity-sub').textContent = s.identitySub;
-    $('kpi-contigs').innerHTML = `${esc(s.contigsCount)} <span class="kpi-unit-text">pieces</span>`;
+    kpi('kpi-contigs', fnum(s.contigsCount), ' <span class="kpi-unit-text">pieces</span>');
     $('kpi-contigs-sub').textContent = `Longest ${s.longest} · N50 ${s.n50}`;
-    $('kpi-runtime').innerHTML = `${esc(s.runtime)} <span class="kpi-unit-text">s</span>`;
+    kpi('kpi-runtime', s.runtime, ' <span class="kpi-unit-text">s</span>');
     $('kpi-runtime-sub').textContent = `${s.coverage} coverage`;
 
     $('g-nodes').textContent = s.graph.nodes;
@@ -314,43 +627,314 @@
     $('g-branch').textContent = s.graph.branching;
   }
 
-  // ---- Render 7-Stage Pipeline Bar ----
-  function renderPipelineBar() {
-    const s = getSample();
-    const bar = $('pipeline-bar');
-    bar.innerHTML = '';
+  // ===================== THE REAL GRAPH =====================
+  // The full graph has tens of thousands of nodes, almost all on straight
+  // stretches (one arrow in, one out). The C program (-graph) collapses each
+  // straight stretch into one "unitig", keeping every fork and dead end. Here
+  // each unitig is a line between two junction dots, coloured by where it
+  // lies in the genome; grey dashed lines are not in the genome at all.
+  const COLOR_STOPS = [[139, 29, 65], [217, 119, 6], [15, 118, 110], [37, 99, 235]];
+  let layoutTimer = null;
 
-    s.stages.forEach((st, idx) => {
-      const btn = document.createElement('button');
-      btn.className = `stage-pill${idx === state.activeStageIdx ? ' active' : ''}`;
-      btn.innerHTML = `
-        <span class="stage-pill-num">${esc(st.num)}</span>
-        <span class="stage-pill-name">${esc(st.name)}</span>
-        <span class="stage-pill-time">${pendingText() || esc(st.time)}</span>
-      `;
-      btn.addEventListener('click', () => {
-        state.activeStageIdx = idx;
-        renderPipelineBar();
-        updateGraphStageHeader();
-      });
-      bar.appendChild(btn);
+  function genomeColor(f) {
+    const x = Math.min(0.9999, Math.max(0, f)) * (COLOR_STOPS.length - 1);
+    const i = Math.floor(x);
+    const t = x - i;
+    const [a, b] = [COLOR_STOPS[i], COLOR_STOPS[i + 1]];
+    const c = a.map((v, j) => Math.round(v + (b[j] - v) * t));
+    return `rgb(${c[0]},${c[1]},${c[2]})`;
+  }
+
+  function drawRealGraph(g, animate) {
+    const svg = $('real-graph-svg');
+    if (layoutTimer) cancelAnimationFrame(layoutTimer);
+    svg.innerHTML = '';
+    svg.classList.remove('has-hover');
+    $('graph-tooltip').classList.add('hidden');
+    if (!g || !g.pieces.length) {
+      $('real-graph-counts').textContent = '';
+      $('real-graph-note').textContent = 'No graph was produced for this run.';
+      return;
+    }
+
+    const errorsShown = g.shown - g.inGenome;
+    $('real-graph-counts').textContent =
+      `${fnum(g.total)} stretch${g.total === 1 ? '' : 'es'} · ${fnum(g.inGenome)} found in the genome · ` +
+      `${fnum(errorsShown)} not in the genome (error branches)${g.total > g.shown ? ` · ${fnum(g.shown)} longest drawn` : ''}`;
+    $('real-graph-note').textContent =
+      'Each line is one straight stretch (unitig) of this run\'s real de Bruijn graph: chains of nodes with one arrow in and one out are collapsed into a single line, so every fork and dead end is kept. ' +
+      'Both DNA strands are merged, so each stretch appears once. Hover a line for its length, position and letters.' +
+      (g.total > g.shown ? ` Showing the ${fnum(g.shown)} longest of ${fnum(g.total)} stretches.` : '');
+
+    const W = 1000;
+    const H = 420;
+    const maxLen = Math.max(...g.pieces.map((p) => p.len));
+    const junctions = new Map();
+    const junction = (id) => {
+      if (!junctions.has(id)) junctions.set(id, { id, x: 0, y: 0, vx: 0, vy: 0, deg: 0, fsum: 0, fn: 0 });
+      return junctions.get(id);
+    };
+
+    const pieces = g.pieces.map((p) => {
+      const A = junction(p.a);
+      const B = junction(p.b);
+      A.deg += 1;
+      B.deg += 1;
+      const placed = p.start !== null;
+      if (placed) {
+        const fs = p.start / g.genomeLen;
+        const fe = p.end / g.genomeLen;
+        A.fsum += p.flip ? fe : fs; A.fn += 1;
+        B.fsum += p.flip ? fs : fe; B.fn += 1;
+      }
+      return {
+        ...p, A, B, placed,
+        // placed stretches are as long as the part of the genome they cover;
+        // error branches are short spurs
+        rest: placed ? Math.max(18, (p.len / g.genomeLen) * (W - 80)) : 16 + 7 * Math.log(p.len),
+        width: 1.6 + 4.2 * (Math.log(p.len) / Math.log(Math.max(maxLen, 3))),
+        color: placed ? genomeColor((p.start + p.len / 2) / g.genomeLen) : '#94a3b8'
+      };
     });
+
+    // lines between the same two junctions are curved apart (bubbles)
+    const pairCount = {};
+    pieces.forEach((p) => {
+      const key = [p.a, p.b].sort().join('|');
+      p.pairIndex = pairCount[key] = (pairCount[key] ?? -1) + 1;
+    });
+    pieces.forEach((p) => {
+      const n = pairCount[[p.a, p.b].sort().join('|')] + 1;
+      p.bend = n > 1 ? (p.pairIndex - (n - 1) / 2) * 42 : 0;
+    });
+
+    // junctions of placed stretches sit at their genome position (x axis =
+    // genome, left = start); error branches hang off wherever they attach
+    const nodes = [...junctions.values()];
+    const gx = (f) => 40 + f * (W - 80);
+    nodes.forEach((n) => {
+      n.target = n.fn ? gx(n.fsum / n.fn) : null;
+      n.hub = false;
+      n.x = n.target ?? gx(Math.random());
+      n.y = H / 2 + (Math.random() - 0.5) * (n.fn ? 10 : 60);
+    });
+    // an unplaced junction where several error stretches meet ("hub") is
+    // lifted above the chain, at the average position of what it joins
+    nodes.forEach((n) => {
+      if (n.target !== null || n.deg < 2) return;
+      const xs = pieces.filter((p) => p.A === n || p.B === n)
+        .map((p) => (p.A === n ? p.B : p.A).target).filter((x) => x !== null);
+      if (!xs.length) return;
+      n.target = xs.reduce((a, b) => a + b, 0) / xs.length;
+      n.hub = true;
+      n.x = n.target;
+      n.y = H / 2 - 120;
+    });
+    // error stretches to a hub, or joining two far-apart places, are drawn faintly
+    pieces.forEach((p) => {
+      if (!p.placed && (p.A.hub || p.B.hub)) { p.jump = true; return; }
+      p.jump = !p.placed && p.A.target !== null && p.B.target !== null &&
+        Math.abs(p.A.target - p.B.target) > 60;
+      if (p.jump) p.bend = -Math.min(160, 30 + Math.abs(p.A.target - p.B.target) * 0.18);
+    });
+    pieces.forEach((p) => {        // start a spur next to the junction it hangs from
+      if (p.placed) return;
+      const anchor = p.A.target !== null ? p.A : p.B.target !== null ? p.B : null;
+      const free = anchor === p.A ? p.B : p.A;
+      if (anchor && free.target === null) {
+        free.x = anchor.x + (Math.random() - 0.5) * 30;
+        free.y = anchor.y + (Math.random() < 0.5 ? -1 : 1) * (20 + Math.random() * 30);
+      }
+    });
+
+    // SVG elements (created once, moved every frame)
+    const NS = 'http://www.w3.org/2000/svg';
+    const layer = (cls) => { const el = document.createElementNS(NS, 'g'); el.setAttribute('class', cls); svg.appendChild(el); return el; };
+    const lineLayer = layer('lines');
+    const hitLayer = layer('hits');
+    const dotLayer = layer('dots');
+    const axisLayer = layer('axis');
+    const labelLayer = layer('labels');
+    const labelled = new Set(pieces.filter((p) => p.len >= 500).sort((a, b) => b.len - a.len).slice(0, 6));
+
+    pieces.forEach((p) => {
+      p.el = document.createElementNS(NS, 'path');
+      p.el.setAttribute('class', 'piece');
+      p.el.setAttribute('stroke', p.color);
+      p.el.setAttribute('stroke-width', p.width.toFixed(2));
+      if (!p.placed) p.el.setAttribute('stroke-dasharray', '4 4');
+      if (p.jump) {
+        p.el.setAttribute('stroke-opacity', '0.4');
+        p.el.setAttribute('stroke-width', '1.2');
+      }
+      lineLayer.appendChild(p.el);
+      p.hit = document.createElementNS(NS, 'path');
+      p.hit.setAttribute('class', 'piece-hit');
+      hitLayer.appendChild(p.hit);
+      p.hit.addEventListener('mouseenter', (e) => hoverPiece(p, e, true));
+      p.hit.addEventListener('mousemove', (e) => moveTooltip(e));
+      p.hit.addEventListener('mouseleave', (e) => hoverPiece(p, e, false));
+      if (labelled.has(p)) {
+        p.label = document.createElementNS(NS, 'text');
+        p.label.setAttribute('class', 'piece-label');
+        p.label.setAttribute('text-anchor', 'middle');
+        p.label.textContent = `${fnum(p.len)} bp`;
+        labelLayer.appendChild(p.label);
+      }
+    });
+    nodes.forEach((n) => {
+      n.el = document.createElementNS(NS, 'circle');
+      n.el.setAttribute('r', n.deg >= 3 ? 4.5 : n.deg === 1 ? 3 : 3.5);
+      n.el.setAttribute('fill', n.deg === 1 ? '#ffffff' : '#475569');
+      n.el.setAttribute('stroke', '#475569');
+      n.el.setAttribute('stroke-width', '1.5');
+      dotLayer.appendChild(n.el);
+    });
+
+    function pathFor(p) {
+      const { A, B } = p;
+      if (A === B) {                      // a stretch that starts and ends at one junction
+        const r = 10 + p.width * 2;
+        return `M ${A.x} ${A.y} c ${-r} ${-2.2 * r}, ${r} ${-2.2 * r}, 0 0`;
+      }
+      const mx = (A.x + B.x) / 2;
+      const my = (A.y + B.y) / 2;
+      const dx = B.x - A.x;
+      const dy = B.y - A.y;
+      const len = Math.hypot(dx, dy) || 1;
+      const cx = mx - (dy / len) * p.bend;
+      const cy = my + (dx / len) * p.bend;
+      p.mid = { x: (mx + cx) / 2, y: (my + cy) / 2 };
+      return `M ${A.x} ${A.y} Q ${cx} ${cy} ${B.x} ${B.y}`;
+    }
+
+    function draw() {
+      pieces.forEach((p) => {
+        const d = pathFor(p);
+        p.el.setAttribute('d', d);
+        p.hit.setAttribute('d', d);
+        if (p.label) {
+          const at = p.A === p.B ? { x: p.A.x, y: p.A.y - 30 } : p.mid;
+          p.label.setAttribute('x', at.x.toFixed(1));
+          p.label.setAttribute('y', (at.y - 7).toFixed(1));
+        }
+      });
+      nodes.forEach((n) => {
+        n.el.setAttribute('cx', n.x.toFixed(1));
+        n.el.setAttribute('cy', n.y.toFixed(1));
+      });
+      drawAxis();
+      fit();
+    }
+
+    // genome-position axis under the graph
+    function drawAxis() {
+      const y = Math.max(...nodes.map((n) => n.y)) + 34;
+      const step = niceStep(g.genomeLen);
+      let html = `<line x1="${gx(0)}" y1="${y}" x2="${gx(1)}" y2="${y}" stroke="#cbd5e1" stroke-width="1"/>`;
+      for (let v = 0; v <= g.genomeLen; v += step) {
+        const x = gx(v / g.genomeLen);
+        html += `<line x1="${x}" y1="${y}" x2="${x}" y2="${y + 5}" stroke="#94a3b8"/>` +
+          `<text x="${x}" y="${y + 17}" text-anchor="middle" class="axis-label">${fnum(v)}</text>`;
+      }
+      html += `<text x="${gx(1)}" y="${y + 31}" text-anchor="end" class="axis-label">position in the genome (letters)</text>`;
+      axisLayer.innerHTML = html;
+    }
+
+    function fit() {
+      let x0 = Infinity; let y0 = Infinity; let x1 = -Infinity; let y1 = -Infinity;
+      nodes.forEach((n) => { x0 = Math.min(x0, n.x); y0 = Math.min(y0, n.y); x1 = Math.max(x1, n.x); y1 = Math.max(y1, n.y); });
+      x0 = Math.min(x0, gx(0)); x1 = Math.max(x1, gx(1));
+      y1 += 40;                         // room for the axis
+      const pad = 30;
+      const w = Math.max(x1 - x0 + 2 * pad, 300);
+      const h = Math.max(y1 - y0 + 2 * pad, 200);
+      svg.setAttribute('viewBox', `${(x0 + x1) / 2 - w / 2} ${(y0 + y1) / 2 - h / 2} ${w} ${h}`);
+    }
+
+    // force layout: springs along stretches, junctions push apart, placed
+    // junctions are pulled towards their genome position (left to right)
+    function tick(alpha) {
+      for (let i = 0; i < nodes.length; i += 1) {
+        const a = nodes[i];
+        for (let j = i + 1; j < nodes.length; j += 1) {
+          const b = nodes[j];
+          let dx = a.x - b.x;
+          let dy = a.y - b.y;
+          let d2 = dx * dx + dy * dy;
+          if (d2 > 6400) continue;
+          if (d2 < 1) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; d2 = 1; }
+          const f = (260 / d2) * alpha;
+          a.vx += dx * f; a.vy += dy * f;
+          b.vx -= dx * f; b.vy -= dy * f;
+        }
+      }
+      pieces.forEach((p) => {
+        if (p.A === p.B || p.jump) return;
+        const dx = p.B.x - p.A.x;
+        const dy = p.B.y - p.A.y;
+        const d = Math.hypot(dx, dy) || 1;
+        const f = ((d - p.rest) / d) * 0.08 * alpha;
+        p.A.vx += dx * f; p.A.vy += dy * f;
+        p.B.vx -= dx * f; p.B.vy -= dy * f;
+      });
+      nodes.forEach((n) => {
+        if (n.target !== null) {         // stay at its genome position
+          n.x += (n.target - n.x) * 0.35;
+          n.vx *= 0.5;
+        }
+        const homeY = n.hub ? H / 2 - 120 : H / 2;
+        n.vy += (homeY - n.y) * (n.target !== null ? 0.05 : 0.004) * alpha;
+        n.vx *= 0.82; n.vy *= 0.82;
+        n.x += n.vx; n.y += n.vy;
+      });
+    }
+
+    function niceStep(len) {
+      const raw = len / 5;
+      const mag = 10 ** Math.floor(Math.log10(raw));
+      return [1, 2, 5, 10].map((m) => m * mag).find((v) => v >= raw);
+    }
+
+    const TICKS = 280;
+    if (!animate) {
+      for (let t = 0; t < TICKS; t += 1) tick(1 - t / TICKS);
+      draw();
+      return;
+    }
+    let t = 0;
+    const frame = () => {
+      for (let s = 0; s < 4 && t < TICKS; s += 1, t += 1) tick(1 - t / TICKS);
+      draw();
+      if (t < TICKS) layoutTimer = requestAnimationFrame(frame);
+    };
+    draw();
+    layoutTimer = requestAnimationFrame(frame);
+
+    function hoverPiece(p, e, on) {
+      svg.classList.toggle('has-hover', on);
+      p.el.classList.toggle('hover', on);
+      const tip = $('graph-tooltip');
+      if (!on) { tip.classList.add('hidden'); return; }
+      tip.innerHTML = p.placed
+        ? `<strong>${fnum(p.len)} letters</strong><br>genome positions ${fnum(p.start + 1)}–${fnum(p.end)}<br><span class="mono">${esc(p.seq)}…</span>`
+        : `<strong>${fnum(p.len)} letters</strong> · not found in the genome<br>a branch made of leftover sequencing errors<br><span class="mono">${esc(p.seq)}${p.len > p.seq.length ? '…' : ''}</span>`;
+      tip.classList.remove('hidden');
+      moveTooltip(e);
+    }
   }
 
-  // Stage time placeholder while busy: nothing runs during a download
-  function pendingText() {
-    if (!state.running) return '';
-    return state.phase === 'download' ? 'waiting for download' : 'running…';
+  function moveTooltip(e) {
+    const tip = $('graph-tooltip');
+    const box = $('real-graph-svg').parentElement.getBoundingClientRect();
+    let x = e.clientX - box.left + 14;
+    const y = e.clientY - box.top + 14;
+    if (x + 290 > box.width) x = e.clientX - box.left - 290;
+    tip.style.left = `${Math.max(0, x)}px`;
+    tip.style.top = `${y}px`;
   }
 
-  function updateGraphStageHeader() {
-    const st = getSample().stages[state.activeStageIdx];
-    $('graph-stage-num').textContent = st.num;
-    $('graph-stage-title').textContent = st.name;
-    $('graph-stage-time').textContent = pendingText() || st.time;
-  }
-
-  // ---- Render Middle de Bruijn Graph (Toy Walk) ----
+  // ===================== TOY WALK =====================
   const nodePositions = [
     { x: 65,  y: 145 }, // AC
     { x: 170, y: 112 }, // CG
@@ -531,7 +1115,7 @@
     renderDebruijnGraph();
   });
 
-  // ---- Page 2: Samples & Raw Input ----
+  // ===================== SAMPLES PAGE =====================
   function renderSamplesPage() {
     const recList = $('recommended-list');
     const edgeList = $('edge-other-list');
@@ -540,7 +1124,6 @@
 
     Object.values(catalog).forEach((s) => {
       const r = results[s.key];
-      const recovered = r?.recovered ?? s.saved?.recovered;
       let sub;
       if (r) {
         sub = `${s.meta} · ${r.reads} reads · ${r.coverage}`;
@@ -556,7 +1139,7 @@
           <div class="sample-row-title mono">${esc(s.id)} ${s.warning ? `<span class="badge-warn">${esc(s.warning)}</span>` : ''}</div>
           <div class="sample-row-sub">${esc(sub)}</div>
         </div>
-        <span class="badge-soft mono">${recovered ? `${esc(recovered)}%` : '—'}</span>
+        <span class="badge-soft mono">${r ? `${esc(r.recovered)}%` : '—'}</span>
       `;
       row.addEventListener('click', () => {
         if (state.running) return;
@@ -571,11 +1154,11 @@
       }
     });
 
-    const cur = getSample();
+    const cur = getSample() || previews[state.sampleKey];
     if (!cur) return;
-    $('raw-sample-label').textContent = cur.rawFastqName || `${cur.id}.fastq`;
+    $('raw-sample-label').textContent = cur.rawFastqName || '—';
     $('raw-fastq-preview').textContent = cur.rawFastq || '';
-    $('raw-fasta-label').textContent = cur.rawFastaName || `${cur.id}.fasta`;
+    $('raw-fasta-label').textContent = cur.rawFastaName || '—';
     $('raw-fasta-preview').textContent = cur.rawFasta || '';
   }
 
@@ -626,20 +1209,7 @@
         await uploadFile(answer, up.key);
       }
       await loadCatalog();
-      const s = catalog[up.key];
-      state.sampleKey = up.key;
-      state.mode = s.mode;
-      populateSampleDropdown();
-      showSimParams();
-      applyDefaults(s);
-      document.querySelectorAll('#mode-toggle .seg-btn').forEach((b) => {
-        b.classList.toggle('active', b.dataset.mode === state.mode);
-      });
-      $('header-sample-pill').textContent = s.id;
-      $('sidebar-sample-meta').textContent = s.meta;
-      $('raw-sample-label').textContent = up.name;
-      $('raw-fastq-preview').textContent = up.preview;
-      renderSamplesPage();
+      await selectSample(up.key);
       showNotice(`Uploaded ${up.name}${answer ? ` with answer ${answer.name}` : ' (no answer given: graded against SARS-CoV-2 Wuhan-Hu-1)'}. It is now the active sample: press Run assembly on the Dashboard.`, 'info');
       setStatus('Uploaded · press Run assembly');
     } catch (err) {
@@ -647,7 +1217,7 @@
     }
   });
 
-  // ---- Page 3: Alignment & Histogram ----
+  // ===================== ALIGNMENT PAGE =====================
   function renderAlignmentPage() {
     const s = getSample();
     $('hist-threshold-badge').textContent = `Threshold: min = ${s.minCount}${s.autoMin ? ' (auto)' : ''}`;
@@ -711,7 +1281,7 @@
       : '<span class="muted">No missing stretches</span>';
   }
 
-  // ---- Page 4: Contigs & Console ----
+  // ===================== CONTIGS & CONSOLE PAGE =====================
   function colorizeSeq(seq) {
     return seq.split('').map((ch) => `<span class="base-${ch}">${ch}</span>`).join('');
   }
@@ -719,10 +1289,9 @@
   function renderContigsPage() {
     const s = getSample();
     const shown = s.contigs.length;
-    $('contigs-count-badge').textContent = `${s.contigsCount} contigs · N50 ${s.n50}` +
+    $('contigs-count-badge').textContent = `${fnum(s.contigsCount)} contigs · N50 ${s.n50}` +
       (s.contigsCount > shown ? ` · showing ${shown}` : '');
-    $('console-runtime-label').textContent = `Total time: ${s.runtimeExact || s.runtime} s` +
-      (s.source === 'saved' ? ` · saved in ${s.savedFile}` : '');
+    $('console-runtime-label').textContent = `Total time: ${s.runtimeExact || s.runtime} s`;
     $('console-command').textContent = s.command ? `$ ${s.command}` : '';
     $('console-command').classList.toggle('hidden', !s.command);
     $('console-output').textContent = s.consoleLog;
@@ -746,23 +1315,16 @@
   // ---- Download contigs.fasta & Copy console ----
   $('download-fasta-btn').addEventListener('click', () => {
     const s = getSample();
-    if (!s) return;
-    const a = document.createElement('a');
-    let url = s.downloadUrl;
-    let made = false;
-    if (!url) {
-      const fastaText = s.contigs
-        .map((c, idx) => `>${s.id}_contig_${idx + 1} length=${c.len}\n${c.seq}`)
-        .join('\n');
-      url = URL.createObjectURL(new Blob([fastaText], { type: 'text/plain' }));
-      made = true;
+    if (!s || !s.downloadUrl) {
+      showNotice('Run an assembly first: the contigs file is made by the run.', 'info');
+      return;
     }
-    a.href = url;
+    const a = document.createElement('a');
+    a.href = s.downloadUrl;
     a.download = `${String(s.id).replace(/[^\w.-]+/g, '_')}_contigs.fasta`;
     document.body.appendChild(a);
     a.click();
     a.remove();
-    if (made) URL.revokeObjectURL(url);
   });
 
   $('copy-console-btn').addEventListener('click', () => {
@@ -775,39 +1337,23 @@
     }, 1500);
   });
 
-  // ---- Render Everything ----
-  function renderAll() {
-    if (!getSample()) return;
-    renderHeaderAndKPIs();
-    renderPipelineBar();
-    updateGraphStageHeader();
-    renderSamplesPage();
-    renderAlignmentPage();
-    renderContigsPage();
-  }
-
+  // ===================== START =====================
   async function loadCatalog() {
     const { samples } = await api('/api/samples');
     samples.forEach((s) => { catalog[s.key] = s; });
   }
 
-  // Without server.py (e.g. index.html opened directly), fall back to the
-  // example numbers in data.js so the page still shows something.
-  function useOfflineData() {
-    state.offline = true;
-    Object.entries(window.ASSEMBLER_DATA.samples).forEach(([key, s]) => {
-      catalog[key] = { ...s, key, fastqReady: true, defaults: { k: s.k, min: 0, strands: 2 } };
-      results[key] = { ...s, source: 'offline' };
-    });
-    showNotice('Backend not running: showing example data only. To run the real assembler, start the server in WSL with "python3 server.py" and open http://localhost:8000', 'error');
-  }
-
   async function init() {
     renderDebruijnGraph();
+    renderEmpty();
+    setView('real');
     try {
       await loadCatalog();
     } catch {
-      useOfflineData();
+      state.offline = true;
+      setStatus('Backend not running', 'error');
+      showNotice('The backend is not running, so nothing can be assembled. Start the server in WSL with "python3 server.py" and open http://localhost:8000. The toy example ("How it works") still works.', 'error');
+      return;
     }
     const first = catalog.ERR4204296 ? 'ERR4204296' : Object.keys(catalog)[0];
     if (first) await selectSample(first);

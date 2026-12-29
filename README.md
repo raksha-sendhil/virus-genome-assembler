@@ -40,6 +40,14 @@ the k-mer histogram, the coverage track, the contigs and the full console
 output. To assemble a sample the project has never seen, upload its fragments
 together with its answer genome: four are ready in [demo/](demo/README.md).
 
+Every number starts blank and comes from a live run: the server streams the
+assembler's output line by line, so each of the 7 stages lights up as the C
+program reaches it, with its real output and timing. After the run, the
+dashboard draws the real de Bruijn graph of that run in compacted form: each
+straight stretch (unitig) is one line, coloured by its position in the genome,
+so forks, dead ends and error branches are visible. The assembler writes this
+graph with the optional `-graph FILE` flag.
+
 ---
 
 ## 1. Problem statement
